@@ -61,6 +61,7 @@ def compile_public_web_policy() -> CompiledWebPolicy:
             "include_workdir": True,
             "read_write": ["/dev/ptmx", "/dev/tty", "/dev/pts"],
         },
+        "process": {"run_as_user": "1000", "run_as_group": "1000"},
         "network_policies": {
             "public_web": {
                 "name": "public-web-read",
