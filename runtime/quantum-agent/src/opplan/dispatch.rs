@@ -21,6 +21,42 @@ fn reject(runtime: &ToolRuntime, reason: impl AsRef<str>) -> ToolOutput {
     ))
 }
 
+fn specialist_text_is_empty(output: &ToolOutput) -> bool {
+    let ToolOutput::Command(command) = output else {
+        return false;
+    };
+    command.update.iter().any(|(key, value)| {
+        if key != "messages" {
+            return false;
+        }
+        value
+            .to_value()
+            .as_array()
+            .and_then(|list| list.first())
+            .and_then(|message| message["content"].as_str())
+            .is_some_and(|text| text.trim().is_empty())
+    })
+}
+
+/// Record the empty result so one later `before_model` writer can block the objective.
+fn publish_failure_receipt(
+    mut output: ToolOutput,
+    call_id: &str,
+    task_id: &str,
+    subagent_type: &str,
+) -> ToolOutput {
+    let ToolOutput::Command(command) = &mut output else {
+        return output;
+    };
+    command.update.push((
+        "delegation_failure_events".into(),
+        CVal::json(json!({
+            call_id: {"task_id": task_id, "subagent_type": subagent_type}
+        })),
+    ));
+    output
+}
+
 /// Harness reports `success` even when a specialist returned no text, which the
 /// coordinator then reads as finished work and delegates again.
 fn flag_empty_result(mut output: ToolOutput, task_id: &str) -> ToolOutput {
@@ -138,8 +174,16 @@ pub fn planned_task_tool(original: ToolRef, backend: BackendRef) -> ToolRef {
                 {
                     return Ok(reject(&runtime, error));
                 }
+                let call_id = runtime.tool_call_id.clone();
+                let role = role.to_owned();
                 let output = original.invoke(args, runtime).await?;
-                Ok(flag_empty_result(output, &task_id))
+                let empty = specialist_text_is_empty(&output);
+                let output = flag_empty_result(output, &task_id);
+                Ok(if empty {
+                    publish_failure_receipt(output, &call_id, &task_id, &role)
+                } else {
+                    output
+                })
             }
         },
     )
@@ -327,17 +371,38 @@ mod tests {
         command.update[0].1.to_value()[0].clone()
     }
 
+    fn receipt(output: &ToolOutput) -> Option<Value> {
+        let ToolOutput::Command(command) = output else {
+            panic!("expected a command");
+        };
+        command
+            .update
+            .iter()
+            .find(|(key, _)| key == "delegation_failure_events")
+            .map(|(_, value)| value.to_value())
+    }
+
     #[test]
     fn empty_specialist_result_is_an_error() {
-        let message = task_message(flag_empty_result(task_output(" \n"), "OBJ-1"));
+        let output = task_output(" \n");
+        assert!(specialist_text_is_empty(&output));
+        let flagged = flag_empty_result(output, "OBJ-1");
+        let published = publish_failure_receipt(flagged, "call-1", "OBJ-1", "recon");
+        let message = task_message(published.clone());
         assert_eq!(message["status"], "error");
         assert_eq!(message["tool_call_id"], "call-1");
         assert!(message["content"].as_str().unwrap().contains("OBJ-1"));
+        assert_eq!(
+            receipt(&published).unwrap()["call-1"],
+            json!({"task_id":"OBJ-1","subagent_type":"recon"})
+        );
     }
 
     #[test]
     fn non_empty_specialist_result_is_unchanged() {
-        let message = task_message(flag_empty_result(task_output("found 2 hosts"), "OBJ-1"));
+        let output = task_output("found 2 hosts");
+        assert!(!specialist_text_is_empty(&output));
+        let message = task_message(flag_empty_result(output, "OBJ-1"));
         assert_eq!(message["status"], "success");
         assert_eq!(message["content"], "found 2 hosts");
     }
