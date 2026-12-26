@@ -975,6 +975,12 @@ async fn run_durable_owner(
             return Err(error);
         }
     };
+    let coordinator_steps = crate::step_budget::configured_steps(
+        std::env::var("DECEPTICON_RECURSION_LIMIT").ok().as_deref(),
+    );
+    let hooks = crate::step_budget::hook_node_counts(graph.nodes.keys().map(String::as_str));
+    opts.recursion_limit =
+        crate::step_budget::effective_recursion_limit(coordinator_steps, Some(hooks)) as i64;
     let (dispatch, active) = dispatch_claim(&store, pending).await?;
     let control = Arc::new(RunControl::default());
     opts.durability = Durability::Sync;

@@ -514,6 +514,38 @@ mod tests {
         }
     }
 
+    struct OpplanReadModel(AtomicUsize);
+
+    impl ChatModel for OpplanReadModel {
+        fn invoke(&self, _request: ModelRequest) -> BoxFut<std::result::Result<Value, Fail>> {
+            let turn = self.0.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Ok(match turn {
+                    0 => quantum_agent_harness::prelude::messages::ai(
+                        "",
+                        None,
+                        &[quantum_agent_harness::prelude::messages::ToolCall::new(
+                            "list_objectives",
+                            json!({}),
+                            "list-1",
+                        )],
+                    ),
+                    1 => quantum_agent_harness::prelude::messages::ai(
+                        "",
+                        None,
+                        &[quantum_agent_harness::prelude::messages::ToolCall::new(
+                            "get_objective",
+                            json!({"objective_id":"OBJ-1"}),
+                            "get-2",
+                        )],
+                    ),
+                    _ => quantum_agent_harness::prelude::messages::ai("done", None, &[]),
+                })
+            }
+            .boxed()
+        }
+    }
+
     struct ScriptedRuntimeBackend {
         keys: Mutex<VecDeque<WorkRuntimeKey>>,
         graph: Arc<Graph>,
@@ -1628,5 +1660,77 @@ mod tests {
         assert_eq!(local_status, StatusCode::OK, "{local_view}");
         assert_eq!(http_view["run_id"], local_view["run_id"]);
         assert_eq!(model_effects.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn work_start_three_turn_opplan_read_passes_recursion_limit() {
+        let fixture = fixture().await;
+        let graph = build_agent_with_kg_observed(
+            AgentBuild {
+                model: Arc::new(OpplanReadModel(AtomicUsize::new(0))),
+                role: "decepticon".into(),
+                system_prompt: "OPPLAN read recursion".into(),
+                backend: Arc::new(StateBackend) as BackendRef,
+                subagents: vec![],
+                tools: vec![],
+                model_info: ModelInfo::default(),
+                step_budget: None,
+                budget: None,
+                sandbox_notification: None,
+                model_override: None,
+                run_controls: None,
+            },
+            None,
+            GraphObservationPolicy::RuntimeEventsOnly,
+        )
+        .unwrap();
+        let quantum = runtime_with_graph(
+            &fixture,
+            vec![fixture.key.clone(), fixture.key.clone()],
+            Arc::new(graph),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let router = router_with_execution_runtime(
+            fixture.store.clone(),
+            SECRET,
+            WorkExecutionRuntime::default().with_quantum_runtime(quantum),
+        );
+        let (status, started) = json(
+            router.clone(),
+            post(
+                &invocation_uri(&fixture),
+                json!({"request_id":"00000000-0000-4000-8000-000000000125","operation":"start"}),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let id = QuantumRunId::from_str(started["run_id"].as_str().unwrap()).unwrap();
+        terminal(&fixture.store, &id).await;
+        let readback = read_run(router, &fixture).await;
+        let events = readback["events"].as_array().unwrap();
+        assert!(
+            events.iter().any(|event| {
+                event["content"]["type"] == "tool_result"
+                    && event["content"]["content"]
+                        == "No objectives defined yet. Use `commit_opplan` to create a versioned DAG."
+            }),
+            "{readback}"
+        );
+        assert!(
+            events.iter().any(|event| {
+                event["content"]["type"] == "tool_result"
+                    && event["content"]["content"]
+                        == "Objective 'OBJ-1' not found. Available: none (use commit_opplan first)"
+            }),
+            "{readback}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["content"]["type"] == "ai_message"
+                    && event["content"]["content"] == "done"),
+            "{readback}"
+        );
     }
 }
