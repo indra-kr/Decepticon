@@ -71,11 +71,62 @@ fn with_lock<T>(body: impl FnOnce() -> T) -> T {
     body()
 }
 
-fn python_type(value: &Value) -> &'static str {
+#[derive(Clone, Debug, PartialEq)]
+enum StoreNumber {
+    Finite(serde_json::Number),
+    Nan,
+    Infinity,
+    NegInfinity,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum StoreJson {
+    Null,
+    Bool(bool),
+    Number(StoreNumber),
+    String(String),
+    Array(Vec<StoreJson>),
+    Object(Vec<(String, StoreJson)>),
+}
+
+impl StoreJson {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn object_mut(&mut self) -> Option<&mut Vec<(String, StoreJson)>> {
+        match self {
+            Self::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+}
+
+impl From<Value> for StoreJson {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Bool(flag) => Self::Bool(flag),
+            Value::Number(number) => Self::Number(StoreNumber::Finite(number)),
+            Value::String(text) => Self::String(text),
+            Value::Array(items) => Self::Array(items.into_iter().map(Self::from).collect()),
+            Value::Object(map) => Self::Object(
+                map.into_iter()
+                    .map(|(key, item)| (key, Self::from(item)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+fn store_type(value: &StoreJson) -> &'static str {
     match value {
-        Value::Null => "NoneType",
-        Value::Bool(_) => "bool",
-        Value::Number(number) => {
+        StoreJson::Null => "NoneType",
+        StoreJson::Bool(_) => "bool",
+        StoreJson::Number(StoreNumber::Finite(number)) => {
             let raw = number.to_string();
             if raw.contains('.') || raw.contains('e') || raw.contains('E') {
                 "float"
@@ -83,10 +134,34 @@ fn python_type(value: &Value) -> &'static str {
                 "int"
             }
         }
-        Value::String(_) => "str",
-        Value::Array(_) => "list",
-        Value::Object(_) => "dict",
+        StoreJson::Number(_) => "float",
+        StoreJson::String(_) => "str",
+        StoreJson::Array(_) => "list",
+        StoreJson::Object(_) => "dict",
     }
+}
+
+fn object_get<'a>(map: &'a [(String, StoreJson)], key: &str) -> Option<&'a StoreJson> {
+    map.iter()
+        .rev()
+        .find(|(stored, _)| stored == key)
+        .map(|(_, item)| item)
+}
+
+fn object_insert(map: &mut Vec<(String, StoreJson)>, key: &str, value: StoreJson) {
+    if let Some((_, slot)) = map.iter_mut().find(|(stored, _)| stored == key) {
+        *slot = value;
+        return;
+    }
+    map.push((key.to_string(), value));
+}
+
+fn python_isspace(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '\u{001C}'..='\u{001F}')
+}
+
+fn python_strip(text: &str) -> &str {
+    text.trim_matches(python_isspace)
 }
 
 fn decode_utf8(bytes: &[u8]) -> Result<String, NotesError> {
@@ -247,30 +322,336 @@ fn dumps(value: &Value, ensure_ascii: bool) -> String {
     dump_value(value, ensure_ascii, 2, 0)
 }
 
-fn load(workspace: &Path) -> Result<Value, NotesError> {
-    let path = notes_path(workspace);
-    if !path.exists() {
-        return Ok(Value::Array(Vec::new()));
-    }
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok(Value::Array(Vec::new())),
-    };
-    let text = decode_utf8(&bytes)?;
-    match serde_json::from_str::<Value>(&text) {
-        Ok(value) => Ok(value),
-        Err(_) => Ok(Value::Array(Vec::new())),
+fn dump_store_number(number: &StoreNumber) -> String {
+    match number {
+        StoreNumber::Finite(finite) => dump_number(finite),
+        StoreNumber::Nan => "NaN".into(),
+        StoreNumber::Infinity => "Infinity".into(),
+        StoreNumber::NegInfinity => "-Infinity".into(),
     }
 }
 
-fn save(workspace: &Path, notes: &Value) -> Result<(), NotesError> {
+fn dump_store(value: &StoreJson, ensure_ascii: bool, indent: usize, level: usize) -> String {
+    match value {
+        StoreJson::Null => "null".into(),
+        StoreJson::Bool(true) => "true".into(),
+        StoreJson::Bool(false) => "false".into(),
+        StoreJson::Number(number) => dump_store_number(number),
+        StoreJson::String(text) => dump_string(text, ensure_ascii),
+        StoreJson::Array(items) => {
+            if items.is_empty() {
+                return "[]".into();
+            }
+            let pad = " ".repeat(indent * (level + 1));
+            let close = " ".repeat(indent * level);
+            let mut out = String::from("[\n");
+            for (index, item) in items.iter().enumerate() {
+                out.push_str(&pad);
+                out.push_str(&dump_store(item, ensure_ascii, indent, level + 1));
+                if index + 1 != items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&close);
+            out.push(']');
+            out
+        }
+        StoreJson::Object(map) => {
+            if map.is_empty() {
+                return "{}".into();
+            }
+            let pad = " ".repeat(indent * (level + 1));
+            let close = " ".repeat(indent * level);
+            let mut out = String::from("{\n");
+            for (index, (key, item)) in map.iter().enumerate() {
+                out.push_str(&pad);
+                out.push_str(&dump_string(key, ensure_ascii));
+                out.push_str(": ");
+                out.push_str(&dump_store(item, ensure_ascii, indent, level + 1));
+                if index + 1 != map.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&close);
+            out.push('}');
+            out
+        }
+    }
+}
+
+fn dumps_store(value: &StoreJson, ensure_ascii: bool) -> String {
+    dump_store(value, ensure_ascii, 2, 0)
+}
+
+struct JsonParser<'a> {
+    text: &'a str,
+    index: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.text[self.index..]
+    }
+
+    fn skip_ws(&mut self) {
+        let bytes = self.text.as_bytes();
+        while self.index < bytes.len() && matches!(bytes[self.index], b' ' | b'\n' | b'\r' | b'\t')
+        {
+            self.index += 1;
+        }
+    }
+
+    fn eat(&mut self, token: &str) -> bool {
+        if self.rest().starts_with(token) {
+            self.index += token.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if !self.eat("\"") {
+            return None;
+        }
+        let mut out = String::new();
+        while self.index < self.text.len() {
+            let ch = self.rest().chars().next()?;
+            self.index += ch.len_utf8();
+            match ch {
+                '"' => return Some(out),
+                '\\' => {
+                    let escaped = self.rest().chars().next()?;
+                    self.index += escaped.len_utf8();
+                    match escaped {
+                        '"' | '\\' | '/' => out.push(escaped),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => out.push(self.parse_unicode_escape()?),
+                        _ => return None,
+                    }
+                }
+                c if (c as u32) < 0x20 => return None,
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        if self.index + 4 > self.text.len() {
+            return None;
+        }
+        let hex = &self.text[self.index..self.index + 4];
+        self.index += 4;
+        u16::from_str_radix(hex, 16).ok()
+    }
+
+    fn parse_unicode_escape(&mut self) -> Option<char> {
+        let unit = self.parse_hex4()?;
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if !self.eat("\\u") {
+                return None;
+            }
+            let low = self.parse_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return None;
+            }
+            let scalar = 0x10000 + (((unit as u32) - 0xD800) << 10) + ((low as u32) - 0xDC00);
+            char::from_u32(scalar)
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            None
+        } else {
+            char::from_u32(unit as u32)
+        }
+    }
+
+    fn parse_number(&mut self) -> Option<StoreJson> {
+        let start = self.index;
+        if self.eat("-") && self.rest().is_empty() {
+            return None;
+        }
+        if self.eat("0") {
+            if self
+                .rest()
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit())
+            {
+                return None;
+            }
+        } else {
+            let first = self.rest().chars().next()?;
+            if !first.is_ascii_digit() {
+                return None;
+            }
+            self.index += first.len_utf8();
+            while self
+                .rest()
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit())
+            {
+                self.index += 1;
+            }
+        }
+        if self.eat(".") {
+            let first = self.rest().chars().next()?;
+            if !first.is_ascii_digit() {
+                return None;
+            }
+            self.index += 1;
+            while self
+                .rest()
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit())
+            {
+                self.index += 1;
+            }
+        }
+        if self.rest().starts_with('e') || self.rest().starts_with('E') {
+            self.index += 1;
+            if self.rest().starts_with('+') || self.rest().starts_with('-') {
+                self.index += 1;
+            }
+            let first = self.rest().chars().next()?;
+            if !first.is_ascii_digit() {
+                return None;
+            }
+            self.index += 1;
+            while self
+                .rest()
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit())
+            {
+                self.index += 1;
+            }
+        }
+        let raw = &self.text[start..self.index];
+        let number = serde_json::from_str::<serde_json::Number>(raw).ok()?;
+        Some(StoreJson::Number(StoreNumber::Finite(number)))
+    }
+
+    fn parse_value(&mut self) -> Option<StoreJson> {
+        self.skip_ws();
+        if self.eat("null") {
+            return Some(StoreJson::Null);
+        }
+        if self.eat("true") {
+            return Some(StoreJson::Bool(true));
+        }
+        if self.eat("false") {
+            return Some(StoreJson::Bool(false));
+        }
+        if self.eat("NaN") {
+            return Some(StoreJson::Number(StoreNumber::Nan));
+        }
+        if self.eat("Infinity") {
+            return Some(StoreJson::Number(StoreNumber::Infinity));
+        }
+        if self.eat("-Infinity") {
+            return Some(StoreJson::Number(StoreNumber::NegInfinity));
+        }
+        if self.rest().starts_with('"') {
+            return self.parse_string().map(StoreJson::String);
+        }
+        if self.rest().starts_with('[') {
+            return self.parse_array();
+        }
+        if self.rest().starts_with('{') {
+            return self.parse_object();
+        }
+        self.parse_number()
+    }
+
+    fn parse_array(&mut self) -> Option<StoreJson> {
+        self.eat("[");
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.eat("]") {
+            return Some(StoreJson::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            if self.eat("]") {
+                return Some(StoreJson::Array(items));
+            }
+            if !self.eat(",") {
+                return None;
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Option<StoreJson> {
+        self.eat("{");
+        self.skip_ws();
+        let mut map = Vec::new();
+        if self.eat("}") {
+            return Some(StoreJson::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if !self.eat(":") {
+                return None;
+            }
+            let value = self.parse_value()?;
+            object_insert(&mut map, &key, value);
+            self.skip_ws();
+            if self.eat("}") {
+                return Some(StoreJson::Object(map));
+            }
+            if !self.eat(",") {
+                return None;
+            }
+        }
+    }
+}
+
+fn parse_python_json(text: &str) -> Option<StoreJson> {
+    let mut parser = JsonParser { text, index: 0 };
+    let value = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.index == parser.text.len() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn load(workspace: &Path) -> Result<StoreJson, NotesError> {
+    let path = notes_path(workspace);
+    if !path.exists() {
+        return Ok(StoreJson::Array(Vec::new()));
+    }
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(StoreJson::Array(Vec::new())),
+    };
+    let text = decode_utf8(&bytes)?;
+    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+        return Ok(StoreJson::from(value));
+    }
+    Ok(parse_python_json(&text).unwrap_or_else(|| StoreJson::Array(Vec::new())))
+}
+
+fn save(workspace: &Path, notes: &StoreJson) -> Result<(), NotesError> {
     let path = notes_path(workspace);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| NotesError::new("OSError", format!("[Errno] {error}")))?;
     }
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, dumps(notes, true))
+    fs::write(&tmp, dumps_store(notes, true))
         .map_err(|error| NotesError::new("OSError", format!("[Errno] {error}")))?;
     match fs::rename(&tmp, &path) {
         Ok(()) => Ok(()),
@@ -286,122 +667,125 @@ fn save(workspace: &Path, notes: &Value) -> Result<(), NotesError> {
     }
 }
 
-fn python_len(value: &Value) -> Result<usize, NotesError> {
+fn python_len(value: &StoreJson) -> Result<usize, NotesError> {
     match value {
-        Value::Array(items) => Ok(items.len()),
-        Value::Object(map) => Ok(map.len()),
-        Value::String(text) => Ok(text.chars().count()),
+        StoreJson::Array(items) => Ok(items.len()),
+        StoreJson::Object(map) => Ok(map.len()),
+        StoreJson::String(text) => Ok(text.chars().count()),
         other => Err(NotesError::new(
             "TypeError",
-            format!("object of type '{}' has no len()", python_type(other)),
+            format!("object of type '{}' has no len()", store_type(other)),
         )),
     }
 }
 
-fn python_iter(value: &Value) -> Result<Vec<Value>, NotesError> {
+fn python_iter(value: &StoreJson) -> Result<Vec<StoreJson>, NotesError> {
     match value {
-        Value::Array(items) => Ok(items.clone()),
-        Value::Object(map) => Ok(map.keys().cloned().map(Value::String).collect()),
-        Value::String(text) => Ok(text
+        StoreJson::Array(items) => Ok(items.clone()),
+        StoreJson::Object(map) => Ok(map
+            .iter()
+            .map(|(key, _)| StoreJson::String(key.clone()))
+            .collect()),
+        StoreJson::String(text) => Ok(text
             .chars()
-            .map(|ch| Value::String(ch.to_string()))
+            .map(|ch| StoreJson::String(ch.to_string()))
             .collect()),
         other => Err(NotesError::new(
             "TypeError",
-            format!("'{}' object is not iterable", python_type(other)),
+            format!("'{}' object is not iterable", store_type(other)),
         )),
     }
 }
 
-fn python_getitem<'a>(value: &'a Value, key: &str) -> Result<&'a Value, NotesError> {
+fn python_getitem<'a>(value: &'a StoreJson, key: &str) -> Result<&'a StoreJson, NotesError> {
     match value {
-        Value::Object(map) => map
-            .get(key)
-            .ok_or_else(|| NotesError::new("KeyError", format!("'{key}'"))),
-        Value::Array(_) => Err(NotesError::new(
+        StoreJson::Object(map) => {
+            object_get(map, key).ok_or_else(|| NotesError::new("KeyError", format!("'{key}'")))
+        }
+        StoreJson::Array(_) => Err(NotesError::new(
             "TypeError",
             "list indices must be integers or slices, not str",
         )),
-        Value::String(_) => Err(NotesError::new(
+        StoreJson::String(_) => Err(NotesError::new(
             "TypeError",
             "string indices must be integers, not 'str'",
         )),
         other => Err(NotesError::new(
             "TypeError",
-            format!("'{}' object is not subscriptable", python_type(other)),
+            format!("'{}' object is not subscriptable", store_type(other)),
         )),
     }
 }
 
 fn python_get<'a>(
-    value: &'a Value,
+    value: &'a StoreJson,
     key: &str,
-    default: &'a Value,
-) -> Result<&'a Value, NotesError> {
+    default: &'a StoreJson,
+) -> Result<&'a StoreJson, NotesError> {
     match value {
-        Value::Object(map) => Ok(map.get(key).unwrap_or(default)),
+        StoreJson::Object(map) => Ok(object_get(map, key).unwrap_or(default)),
         other => Err(NotesError::new(
             "AttributeError",
-            format!("'{}' object has no attribute 'get'", python_type(other)),
+            format!("'{}' object has no attribute 'get'", store_type(other)),
         )),
     }
 }
 
-fn python_lower(value: &Value) -> Result<String, NotesError> {
+fn python_lower(value: &StoreJson) -> Result<String, NotesError> {
     match value {
-        Value::String(text) => Ok(text.to_lowercase()),
+        StoreJson::String(text) => Ok(text.to_lowercase()),
         other => Err(NotesError::new(
             "AttributeError",
-            format!("'{}' object has no attribute 'lower'", python_type(other)),
+            format!("'{}' object has no attribute 'lower'", store_type(other)),
         )),
     }
 }
 
-fn python_contains(haystack: &Value, needle: &str) -> Result<bool, NotesError> {
+fn python_contains(haystack: &StoreJson, needle: &str) -> Result<bool, NotesError> {
     match haystack {
-        Value::String(text) => Ok(text.contains(needle)),
+        StoreJson::String(text) => Ok(text.contains(needle)),
         other => Err(NotesError::new(
             "TypeError",
-            format!("argument of type '{}' is not iterable", python_type(other)),
+            format!("argument of type '{}' is not iterable", store_type(other)),
         )),
     }
 }
 
-fn python_slice_280(value: &Value) -> Result<Value, NotesError> {
+fn python_slice_280(value: &StoreJson) -> Result<StoreJson, NotesError> {
     match value {
-        Value::String(text) => Ok(Value::String(text.chars().take(280).collect())),
-        Value::Array(items) => Ok(Value::Array(items.iter().take(280).cloned().collect())),
-        Value::Object(_) => Err(NotesError::new("KeyError", "slice(None, 280, None)")),
+        StoreJson::String(text) => Ok(StoreJson::String(text.chars().take(280).collect())),
+        StoreJson::Array(items) => Ok(StoreJson::Array(items.iter().take(280).cloned().collect())),
+        StoreJson::Object(_) => Err(NotesError::new("KeyError", "slice(None, 280, None)")),
         other => Err(NotesError::new(
             "TypeError",
-            format!("'{}' object is not subscriptable", python_type(other)),
+            format!("'{}' object is not subscriptable", store_type(other)),
         )),
     }
 }
 
-fn split_tags(tags: &str) -> Vec<Value> {
+fn split_tags(tags: &str) -> Vec<StoreJson> {
     if tags.is_empty() {
         return Vec::new();
     }
     tags.split(',')
-        .map(str::trim)
+        .map(python_strip)
         .filter(|tag| !tag.is_empty())
-        .map(|tag| Value::String(tag.to_string()))
+        .map(|tag| StoreJson::String(tag.to_string()))
         .collect()
 }
 
 fn query_tags(tags: &str) -> Vec<String> {
     tags.split(',')
-        .map(str::trim)
+        .map(python_strip)
         .filter(|tag| !tag.is_empty())
         .map(|tag| tag.to_lowercase())
         .collect()
 }
 
-fn ids_equal(left: &Value, note_id: &str) -> bool {
+fn ids_equal(left: &StoreJson, note_id: &str) -> bool {
     match left {
-        Value::String(text) => text == note_id,
-        other => other == &json!(note_id),
+        StoreJson::String(text) => text == note_id,
+        other => other == &StoreJson::String(note_id.to_string()),
     }
 }
 
@@ -420,23 +804,31 @@ pub fn create_note(
             false,
         ));
     }
-    let mut note = Map::new();
+    let mut note = Vec::new();
     let id = note_id();
-    note.insert("id".into(), json!(id.clone()));
-    note.insert("title".into(), json!(title));
-    note.insert("content".into(), json!(content));
-    note.insert("category".into(), json!(cat));
-    note.insert("tags".into(), Value::Array(split_tags(tags)));
-    note.insert("author".into(), json!(agent_name));
-    note.insert("created_at".into(), json!(now_seconds()));
+    object_insert(&mut note, "id", StoreJson::String(id.clone()));
+    object_insert(&mut note, "title", StoreJson::String(title.to_string()));
+    object_insert(&mut note, "content", StoreJson::String(content.to_string()));
+    object_insert(&mut note, "category", StoreJson::String(cat));
+    object_insert(&mut note, "tags", StoreJson::Array(split_tags(tags)));
+    object_insert(
+        &mut note,
+        "author",
+        StoreJson::String(agent_name.to_string()),
+    );
+    object_insert(
+        &mut note,
+        "created_at",
+        StoreJson::from(json!(now_seconds())),
+    );
     with_lock(|| {
         let mut notes = load(workspace)?;
         match &mut notes {
-            Value::Array(items) => items.push(Value::Object(note.clone())),
+            StoreJson::Array(items) => items.push(StoreJson::Object(note.clone())),
             other => {
                 return Err(NotesError::new(
                     "AttributeError",
-                    format!("'{}' object has no attribute 'append'", python_type(other)),
+                    format!("'{}' object has no attribute 'append'", store_type(other)),
                 ));
             }
         }
@@ -448,7 +840,7 @@ pub fn create_note(
     })
 }
 
-fn filter_category(notes: Value, category: &str) -> Result<Value, NotesError> {
+fn filter_category(notes: StoreJson, category: &str) -> Result<StoreJson, NotesError> {
     if category.is_empty() {
         return Ok(notes);
     }
@@ -460,15 +852,15 @@ fn filter_category(notes: Value, category: &str) -> Result<Value, NotesError> {
             kept.push(item);
         }
     }
-    Ok(Value::Array(kept))
+    Ok(StoreJson::Array(kept))
 }
 
-fn filter_tags(notes: Value, tags: &str) -> Result<Value, NotesError> {
+fn filter_tags(notes: StoreJson, tags: &str) -> Result<StoreJson, NotesError> {
     if tags.is_empty() {
         return Ok(notes);
     }
     let wanted = query_tags(tags);
-    let empty = Value::Array(Vec::new());
+    let empty = StoreJson::Array(Vec::new());
     let mut kept = Vec::new();
     for item in python_iter(&notes)? {
         let stored = python_get(&item, "tags", &empty)?;
@@ -484,44 +876,50 @@ fn filter_tags(notes: Value, tags: &str) -> Result<Value, NotesError> {
             kept.push(item);
         }
     }
-    Ok(Value::Array(kept))
+    Ok(StoreJson::Array(kept))
 }
 
-fn filter_search(notes: Value, search: &str) -> Result<Value, NotesError> {
+fn filter_search(notes: StoreJson, search: &str) -> Result<StoreJson, NotesError> {
     if search.is_empty() {
         return Ok(notes);
     }
     let needle = search.to_lowercase();
-    let empty = Value::String(String::new());
+    let empty = StoreJson::String(String::new());
     let mut kept = Vec::new();
     for item in python_iter(&notes)? {
         let title = python_lower(python_get(&item, "title", &empty)?)?;
-        let title_hit = python_contains(&Value::String(title), &needle)?;
+        let title_hit = python_contains(&StoreJson::String(title), &needle)?;
         let matched = if title_hit {
             true
         } else {
             let content = python_lower(python_get(&item, "content", &empty)?)?;
-            python_contains(&Value::String(content), &needle)?
+            python_contains(&StoreJson::String(content), &needle)?
         };
         if matched {
             kept.push(item);
         }
     }
-    Ok(Value::Array(kept))
+    Ok(StoreJson::Array(kept))
 }
 
-fn listed_row(item: &Value) -> Result<Value, NotesError> {
-    let empty_tags = Value::Array(Vec::new());
-    let empty_author = Value::String(String::new());
+fn listed_row(item: &StoreJson) -> Result<StoreJson, NotesError> {
+    let empty_tags = StoreJson::Array(Vec::new());
+    let empty_author = StoreJson::String(String::new());
     let content = python_getitem(item, "content")?;
-    Ok(json!({
-        "id": python_getitem(item, "id")?,
-        "title": python_getitem(item, "title")?,
-        "category": python_getitem(item, "category")?,
-        "tags": python_get(item, "tags", &empty_tags)?,
-        "author": python_get(item, "author", &empty_author)?,
-        "preview": python_slice_280(content)?,
-    }))
+    Ok(StoreJson::Object(vec![
+        ("id".into(), python_getitem(item, "id")?.clone()),
+        ("title".into(), python_getitem(item, "title")?.clone()),
+        ("category".into(), python_getitem(item, "category")?.clone()),
+        (
+            "tags".into(),
+            python_get(item, "tags", &empty_tags)?.clone(),
+        ),
+        (
+            "author".into(),
+            python_get(item, "author", &empty_author)?.clone(),
+        ),
+        ("preview".into(), python_slice_280(content)?),
+    ]))
 }
 
 pub fn list_notes(
@@ -539,7 +937,13 @@ pub fn list_notes(
     for item in python_iter(&notes)? {
         rows.push(listed_row(&item)?);
     }
-    Ok(dumps(&json!({"total": total, "notes": rows}), false))
+    Ok(dumps_store(
+        &StoreJson::Object(vec![
+            ("total".into(), StoreJson::from(json!(total))),
+            ("notes".into(), StoreJson::Array(rows)),
+        ]),
+        false,
+    ))
 }
 
 pub fn get_note(workspace: &Path, note_id: &str) -> Result<String, NotesError> {
@@ -547,7 +951,7 @@ pub fn get_note(workspace: &Path, note_id: &str) -> Result<String, NotesError> {
     for item in python_iter(&notes)? {
         let stored = python_getitem(&item, "id")?;
         if ids_equal(stored, note_id) {
-            return Ok(dumps(&item, false));
+            return Ok(dumps_store(&item, false));
         }
     }
     Ok(dumps(
@@ -569,32 +973,32 @@ pub fn update_note(
         for (index, item) in items.iter().enumerate() {
             let stored = python_getitem(item, "id")?.clone();
             if ids_equal(&stored, note_id) {
-                let Value::Array(rows) = &mut notes else {
+                let StoreJson::Array(rows) = &mut notes else {
                     return Err(NotesError::new(
                         "TypeError",
                         format!(
                             "'{}' object does not support item assignment",
-                            python_type(&notes)
+                            store_type(&notes)
                         ),
                     ));
                 };
-                let kind = python_type(&rows[index]);
-                let object = rows[index].as_object_mut().ok_or_else(|| {
+                let kind = store_type(&rows[index]);
+                let object = rows[index].object_mut().ok_or_else(|| {
                     NotesError::new(
                         "TypeError",
                         format!("'{kind}' object does not support item assignment"),
                     )
                 })?;
                 if !content.is_empty() {
-                    object.insert("content".into(), json!(content));
+                    object_insert(object, "content", StoreJson::String(content.to_string()));
                 }
                 if !title.is_empty() {
-                    object.insert("title".into(), json!(title));
+                    object_insert(object, "title", StoreJson::String(title.to_string()));
                 }
                 if !tags.is_empty() {
-                    object.insert("tags".into(), Value::Array(split_tags(tags)));
+                    object_insert(object, "tags", StoreJson::Array(split_tags(tags)));
                 }
-                object.insert("updated_at".into(), json!(now_seconds()));
+                object_insert(object, "updated_at", StoreJson::from(json!(now_seconds())));
                 save(workspace, &notes)?;
                 return Ok(dumps(&json!({"updated": true, "id": note_id}), false));
             }
@@ -623,7 +1027,7 @@ pub fn delete_note(workspace: &Path, note_id: &str) -> Result<String, NotesError
                 false,
             ));
         }
-        save(workspace, &Value::Array(kept))?;
+        save(workspace, &StoreJson::Array(kept))?;
         Ok(dumps(&json!({"deleted": true, "id": note_id}), false))
     })
 }
@@ -1505,5 +1909,173 @@ mod tests {
         );
         unfreeze();
         fs::write(out, dumps(&Value::Object(vectors), false)).unwrap();
+    }
+
+    #[test]
+    fn emit_review_fix_vectors() {
+        let Ok(out) = std::env::var("NOTES_FIX_COMPARE_OUT") else {
+            return;
+        };
+        freeze(FROZEN_TIME_VALUE, "aaaaaaaa");
+        let workspace = tempfile::tempdir().unwrap();
+        expect_ok(create_note(
+            workspace.path(),
+            "t",
+            "c",
+            "general",
+            "\u{001c}foo, bar",
+            "",
+        ));
+        let mut vectors = Map::new();
+        vectors.insert(
+            "file".into(),
+            json!(fs::read_to_string(workspace.path().join("notes.json")).unwrap()),
+        );
+        vectors.insert(
+            "list_foo".into(),
+            json!(expect_ok(list_notes(workspace.path(), "", "foo", ""))),
+        );
+        vectors.insert(
+            "list_u001c".into(),
+            json!(expect_ok(list_notes(
+                workspace.path(),
+                "",
+                "\u{001c}foo",
+                ""
+            ))),
+        );
+        unfreeze();
+        for payload in ["NaN", "Infinity", "-Infinity"] {
+            fs::write(workspace.path().join("notes.json"), payload).unwrap();
+            let list_error = list_notes(workspace.path(), "", "", "").expect_err("nonfinite list");
+            vectors.insert(format!("{payload}_list_kind"), json!(list_error.kind));
+            vectors.insert(format!("{payload}_list_message"), json!(list_error.message));
+            let get_error = get_note(workspace.path(), "x").expect_err("nonfinite get");
+            vectors.insert(format!("{payload}_get_kind"), json!(get_error.kind));
+            vectors.insert(format!("{payload}_get_message"), json!(get_error.message));
+            let create_error = create_note(workspace.path(), "t", "c", "general", "", "")
+                .expect_err("nonfinite create");
+            vectors.insert(format!("{payload}_create_kind"), json!(create_error.kind));
+            vectors.insert(
+                format!("{payload}_create_message"),
+                json!(create_error.message),
+            );
+            vectors.insert(
+                format!("{payload}_file"),
+                json!(fs::read_to_string(workspace.path().join("notes.json")).unwrap()),
+            );
+        }
+        fs::write(out, dumps(&Value::Object(vectors), false)).unwrap();
+    }
+
+    #[test]
+    fn tag_strip_matches_python_u001c() {
+        freeze(FROZEN_TIME_VALUE, "aaaaaaaa");
+        let workspace = tempfile::tempdir().unwrap();
+        expect_ok(create_note(
+            workspace.path(),
+            "t",
+            "c",
+            "general",
+            "\u{001c}foo, bar",
+            "",
+        ));
+        let stored = parse(&fs::read_to_string(workspace.path().join("notes.json")).unwrap());
+        assert_eq!(stored[0]["tags"], json!(["foo", "bar"]));
+        let by_foo = parse(&expect_ok(list_notes(workspace.path(), "", "foo", "")));
+        assert_eq!(by_foo["total"], 1);
+        let by_sep = parse(&expect_ok(list_notes(
+            workspace.path(),
+            "",
+            "\u{001c}foo",
+            "",
+        )));
+        assert_eq!(by_sep["total"], 1);
+        unfreeze();
+    }
+
+    #[test]
+    fn nan_and_infinity_notes_are_floats() {
+        let workspace = tempfile::tempdir().unwrap();
+        for payload in ["NaN", "Infinity", "-Infinity"] {
+            fs::write(workspace.path().join("notes.json"), payload).unwrap();
+            expect_err(
+                list_notes(workspace.path(), "", "", ""),
+                "TypeError",
+                "object of type 'float' has no len()",
+            );
+            expect_err(
+                get_note(workspace.path(), "x"),
+                "TypeError",
+                "'float' object is not iterable",
+            );
+            expect_err(
+                create_note(workspace.path(), "t", "c", "general", "", ""),
+                "AttributeError",
+                "'float' object has no attribute 'append'",
+            );
+            assert_eq!(
+                fs::read_to_string(workspace.path().join("notes.json")).unwrap(),
+                payload
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wrapper_tag_strip_and_nonfinite_store_match_python() {
+        let workspace = tempfile::tempdir().unwrap();
+        let bound = workspace.path().to_str().unwrap();
+        invoke_note_text(
+            "create_note",
+            json!({"title": "t", "content": "c", "tags": "\u{001c}foo, bar"}),
+            Some(bound),
+        )
+        .await
+        .expect("create");
+        let listed = invoke_note_text("list_notes", json!({"tags": "foo"}), Some(bound))
+            .await
+            .expect("list foo");
+        assert_eq!(tool_json(&listed)["total"], 1);
+        for payload in ["NaN", "Infinity", "-Infinity"] {
+            fs::write(workspace.path().join("notes.json"), payload).unwrap();
+            let list_error = invoke_note_text("list_notes", json!({}), Some(bound))
+                .await
+                .expect_err("list");
+            match list_error {
+                Fail::Py(kind, message) => {
+                    assert_eq!(kind, "TypeError");
+                    assert_eq!(message, "object of type 'float' has no len()");
+                }
+                other => panic!("list {other:?}"),
+            }
+            let get_error = invoke_note_text("get_note", json!({"note_id": "x"}), Some(bound))
+                .await
+                .expect_err("get");
+            match get_error {
+                Fail::Py(kind, message) => {
+                    assert_eq!(kind, "TypeError");
+                    assert_eq!(message, "'float' object is not iterable");
+                }
+                other => panic!("get {other:?}"),
+            }
+            let create_error = invoke_note_text(
+                "create_note",
+                json!({"title": "t", "content": "c"}),
+                Some(bound),
+            )
+            .await
+            .expect_err("create");
+            match create_error {
+                Fail::Py(kind, message) => {
+                    assert_eq!(kind, "AttributeError");
+                    assert_eq!(message, "'float' object has no attribute 'append'");
+                }
+                other => panic!("create {other:?}"),
+            }
+            assert_eq!(
+                fs::read_to_string(workspace.path().join("notes.json")).unwrap(),
+                payload
+            );
+        }
     }
 }
