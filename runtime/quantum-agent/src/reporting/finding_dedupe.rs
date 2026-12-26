@@ -1239,12 +1239,28 @@ mod tests {
             check(truncated.path(), "New", "a b c d e f g h zzz").unwrap(),
             "{\n  \"is_duplicate\": true,\n  \"duplicate_of\": \"FIND-1\",\n  \"match_type\": \"description_similarity\",\n  \"overlap\": 0.89,\n  \"recommendation\": \"Review finding 'FIND-1' — descriptions are 88% similar\"\n}"
         );
-        let mixed = workspace_with(&[(
+    }
+
+    #[test]
+    fn mixed_case_descriptions_overlap_like_python() {
+        let mixed_new = workspace_with(&[(
+            "vuln-a.json",
+            r#"{"id":"FIND-1","title":"Other","description":"alpha beta gamma extra"}"#,
+        )]);
+        assert_eq!(
+            check(mixed_new.path(), "New", "Alpha Beta Gamma Zeta").unwrap(),
+            "{\n  \"is_duplicate\": true,\n  \"duplicate_of\": \"FIND-1\",\n  \"match_type\": \"description_similarity\",\n  \"overlap\": 0.75,\n  \"recommendation\": \"Review finding 'FIND-1' — descriptions are 75% similar\"\n}"
+        );
+        let mixed_both = workspace_with(&[(
             "vuln-a.json",
             r#"{"id":"FIND-1","title":"Other","description":"Alpha Beta Gamma Extra"}"#,
         )]);
         assert_eq!(
-            check(mixed.path(), "New", "ALPHA BETA GAMMA ZETA").unwrap(),
+            check(mixed_both.path(), "New", "ALPHA BETA GAMMA ZETA").unwrap(),
+            "{\n  \"is_duplicate\": true,\n  \"duplicate_of\": \"FIND-1\",\n  \"match_type\": \"description_similarity\",\n  \"overlap\": 0.75,\n  \"recommendation\": \"Review finding 'FIND-1' — descriptions are 75% similar\"\n}"
+        );
+        assert_eq!(
+            check(mixed_both.path(), "New", "alpha beta gamma zeta").unwrap(),
             "{\n  \"is_duplicate\": true,\n  \"duplicate_of\": \"FIND-1\",\n  \"match_type\": \"description_similarity\",\n  \"overlap\": 0.75,\n  \"recommendation\": \"Review finding 'FIND-1' — descriptions are 75% similar\"\n}"
         );
     }
