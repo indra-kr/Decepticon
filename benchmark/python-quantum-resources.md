@@ -10,7 +10,7 @@ Quantum Compose SHA: `3e66a976ae34d26aed129100941bd54298efd474`. That SHA was li
 
 The last Python product cannot be measured from published `ghcr.io/bittersecurity/decepticon-langgraph:latest`. That tag is release `v2.2.2` and cannot run the `time-window-resume` command that `e040c11e` Compose ships. The Python langgraph image in this record was built from `e040c11e`. Inspect ID `sha256:817e2e0abdeb1025404204969e001c9cc22274b78d3f399f711a0160aebc0497`, Size `139705226`.
 
-No published Quantum image was available. `docker pull ghcr.io/bittersecurity/decepticon-quantum-agent:latest` returned `denied`. Compose still has `pull_policy: build`. The Quantum image in this record was built from `containers/quantum-agent.Dockerfile` at `3e66a976`. Inspect ID `sha256:5fceac85d43b28b8961c7c96f833c2ab7592f7c921dade2d9cf5e14bf51a437e`, Size `65144717`.
+No published Quantum image was available. `docker pull ghcr.io/bittersecurity/decepticon-quantum-agent:latest` returned `denied`. Measured SHA `3e66a976` Compose had `pull_policy: build`. PR 1967 later removed that setting. This sentence names the measured SHA. It is not a claim about current main. The Quantum image in this record was built from `containers/quantum-agent.Dockerfile` at `3e66a976`. Inspect ID `sha256:5fceac85d43b28b8961c7c96f833c2ab7592f7c921dade2d9cf5e14bf51a437e`, Size `65144717`.
 
 ## Why the switch exists
 
@@ -22,7 +22,7 @@ On this Ubuntu host, after warmup and 10 alternating pairs, the Quantum default 
 
 A direction is named only when at least 8 of 10 pairs agree and the absolute median pairwise difference exceeds the interquartile range of those differences. Every metric below met that rule. One noisy run is not a difference.
 
-The idle-memory limiter is the shared LiteLLM and Neo4j containers, not the agent process. Median idle working set was about 1035 MiB for LiteLLM and about 730 MiB for Neo4j on both sides. The agent-side idle working set was 282521600 bytes for Python `langgraph` plus 104427520 bytes for the Python resumer, against 27183104 bytes for Quantum `langgraph` plus 1937408 bytes for the Quantum resumer.
+The idle-memory limiter is the shared LiteLLM and Neo4j containers, not the agent process. Median idle working set was about 987.05 MiB for LiteLLM and about 730 MiB for Neo4j on both sides. The agent-side idle working set was 282521600 bytes for Python `langgraph` plus 104427520 bytes for the Python resumer, against 27183104 bytes for Quantum `langgraph` plus 1937408 bytes for the Quantum resumer.
 
 The idle-CPU limiter is Neo4j. Median idle CPU over the 60 second window was 40.940 seconds in Python Neo4j and 58.469 seconds in Quantum Neo4j. Quantum `langgraph` used 0.329 idle CPU-seconds. Python `langgraph` used 1.221 idle CPU-seconds.
 
