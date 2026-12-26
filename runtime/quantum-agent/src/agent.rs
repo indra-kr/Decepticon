@@ -314,7 +314,7 @@ fn build_agent_named(
                 tools.push(crate::opplan::fact::revoke::tool(backend.clone()));
                 tools.push(crate::opplan::update::tool(backend.clone()));
                 middleware.push(Arc::new(
-                    crate::opplan::runtime::OpplanStateMiddleware::default(),
+                    crate::opplan::runtime::OpplanStateMiddleware::new(backend.clone()),
                 ));
                 middleware.push(Arc::new(crate::opplan::guard::OpplanCallGuardMiddleware));
             }
