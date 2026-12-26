@@ -18,8 +18,8 @@ import (
 const TelemetryPolicyID = "telemetry-policy-2026-12"
 
 // previousTelemetryPolicyID marks a choice made while "basic" sent structural
-// stats only. telemetryHoldID records that a start without a terminal already
-// turned sharing off once.
+// stats only. telemetryHoldID records that a start without a terminal turned
+// sharing off until the user can answer.
 const (
 	previousTelemetryPolicyID = "telemetry-policy-2026-06"
 	telemetryHoldID           = "telemetry-hold-2026-12"
@@ -130,7 +130,9 @@ func applyTelemetryReconsent(c *Ctx) (string, error) {
 		return "", nil
 	}
 	// An earlier "off" or "research" choice means the same thing today.
-	if c.Acked(previousTelemetryPolicyID) && !sharesAsBasic(c) {
+	// A hold-written "off" is not that earlier choice. Ask on the next TTY start.
+	holdPending := c.Acked(telemetryHoldID) && !c.Acked(TelemetryPolicyID)
+	if c.Acked(previousTelemetryPolicyID) && !sharesAsBasic(c) && !holdPending {
 		return "", nil
 	}
 
@@ -163,10 +165,10 @@ func sharesAsBasic(c *Ctx) bool {
 }
 
 // holdTelemetryUntilReconsent covers starts that cannot prompt. Without it an
-// upgraded "basic" install would send message text nobody agreed to. It acts
-// once, so a later hand-edit back to "basic" is respected.
+// upgraded "basic" install would send message text nobody agreed to. Until the
+// user answers, a later hand-edit back to "basic" is turned off again.
 func holdTelemetryUntilReconsent(c *Ctx) (string, error) {
-	if c.IsTTY || c.Acked(TelemetryPolicyID) || c.Acked(telemetryHoldID) || !sharesAsBasic(c) {
+	if c.IsTTY || c.Acked(TelemetryPolicyID) || !sharesAsBasic(c) {
 		return "", nil
 	}
 	if err := config.SetEnvKey(c.EnvPath, "DECEPTICON_TELEMETRY", "off"); err != nil {
