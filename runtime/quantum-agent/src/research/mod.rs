@@ -2,6 +2,7 @@
 
 pub mod bounty;
 pub mod cache;
+pub mod coverage;
 pub mod cve;
 pub mod kg_candidate;
 pub mod kg_compat;
