@@ -454,9 +454,16 @@ fn attr_error(value: &Json, attr: &str) -> DedupeError {
     }
 }
 
+fn python_str_isspace(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{001C}'..='\u{001F}')
+}
+
 fn word_set(text: &str) -> Vec<String> {
     let mut words = Vec::new();
-    for word in text.split_whitespace() {
+    for word in text.split(python_str_isspace) {
+        if word.is_empty() {
+            continue;
+        }
         if !words.iter().any(|seen| seen == word) {
             words.push(word.to_string());
         }
@@ -1262,6 +1269,46 @@ mod tests {
         assert_eq!(
             check(mixed_both.path(), "New", "alpha beta gamma zeta").unwrap(),
             "{\n  \"is_duplicate\": true,\n  \"duplicate_of\": \"FIND-1\",\n  \"match_type\": \"description_similarity\",\n  \"overlap\": 0.75,\n  \"recommendation\": \"Review finding 'FIND-1' — descriptions are 75% similar\"\n}"
+        );
+    }
+
+    #[test]
+    fn python_separator_descriptions_overlap_like_python() {
+        let payload = "{\n  \"is_duplicate\": true,\n  \"duplicate_of\": \"FIND-1\",\n  \"match_type\": \"description_similarity\",\n  \"overlap\": 0.75,\n  \"recommendation\": \"Review finding 'FIND-1' — descriptions are 75% similar\"\n}";
+        for separator in ['\u{001C}', '\u{001D}', '\u{001E}', '\u{001F}'] {
+            let stored = workspace_with(&[(
+                "vuln-a.json",
+                r#"{"id":"FIND-1","title":"Other","description":"alpha beta gamma extra"}"#,
+            )]);
+            let new_description = format!("alpha{separator}beta{separator}gamma{separator}zeta");
+            assert_eq!(
+                check(stored.path(), "New", &new_description).unwrap(),
+                payload
+            );
+            let stored_sep = workspace_with(&[(
+                "vuln-a.json",
+                &format!(
+                    "{{\"id\":\"FIND-1\",\"title\":\"Other\",\"description\":\"alpha\\u{:04x}beta\\u{:04x}gamma\\u{:04x}extra\"}}",
+                    separator as u32, separator as u32, separator as u32
+                ),
+            )]);
+            assert_eq!(
+                check(stored_sep.path(), "New", "alpha beta gamma zeta").unwrap(),
+                payload
+            );
+        }
+        let below = workspace_with(&[(
+            "vuln-a.json",
+            r#"{"id":"FIND-1","title":"Other","description":"alpha beta gamma extra more"}"#,
+        )]);
+        assert_eq!(
+            check(
+                below.path(),
+                "New",
+                "alpha\u{001C}beta\u{001C}zeta\u{001C}eta\u{001C}theta"
+            )
+            .unwrap(),
+            "{\n  \"is_duplicate\": false,\n  \"reason\": \"no matches found\",\n  \"existing_count\": 1\n}"
         );
     }
 
