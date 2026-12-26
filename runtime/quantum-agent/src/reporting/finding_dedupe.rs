@@ -321,7 +321,7 @@ fn heuristic_hit(
     target_surface: &str,
 ) -> Result<Json, DedupeError> {
     let title_lower = title.to_lowercase();
-    let desc_words = word_set(description);
+    let desc_words = word_set(&description.to_lowercase());
     for finding in existing {
         if finding_title(finding)?.to_lowercase() == title_lower {
             let id = require_id(finding)?;
@@ -1238,6 +1238,14 @@ mod tests {
         assert_eq!(
             check(truncated.path(), "New", "a b c d e f g h zzz").unwrap(),
             "{\n  \"is_duplicate\": true,\n  \"duplicate_of\": \"FIND-1\",\n  \"match_type\": \"description_similarity\",\n  \"overlap\": 0.89,\n  \"recommendation\": \"Review finding 'FIND-1' — descriptions are 88% similar\"\n}"
+        );
+        let mixed = workspace_with(&[(
+            "vuln-a.json",
+            r#"{"id":"FIND-1","title":"Other","description":"Alpha Beta Gamma Extra"}"#,
+        )]);
+        assert_eq!(
+            check(mixed.path(), "New", "ALPHA BETA GAMMA ZETA").unwrap(),
+            "{\n  \"is_duplicate\": true,\n  \"duplicate_of\": \"FIND-1\",\n  \"match_type\": \"description_similarity\",\n  \"overlap\": 0.75,\n  \"recommendation\": \"Review finding 'FIND-1' — descriptions are 75% similar\"\n}"
         );
     }
 
