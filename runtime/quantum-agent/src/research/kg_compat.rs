@@ -637,6 +637,149 @@ pub fn tools() -> Vec<ToolRef> {
     tools_with_store(Arc::new(Neo4jStore::default()))
 }
 
+fn env_text(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_owned())
+}
+
+fn neo4j_health_fields() -> Value {
+    json!({
+        "uri": env_text("DECEPTICON_NEO4J_URI", ""),
+        "user": env_text("DECEPTICON_NEO4J_USER", ""),
+        "database": env_text("DECEPTICON_NEO4J_DATABASE", "neo4j"),
+    })
+}
+
+fn health_f64(row: &Row, key: &str) -> Result<f64, String> {
+    let value: Value = field(row, key)?;
+    if value.is_null() {
+        return Ok(0.0);
+    }
+    value
+        .as_f64()
+        .or_else(|| value.as_i64().map(|number| number as f64))
+        .ok_or_else(|| format!("KG {key} was not numeric"))
+}
+
+fn health_i64(row: &Row, key: &str) -> Result<i64, String> {
+    let value: Value = field(row, key)?;
+    if value.is_null() {
+        return Ok(0);
+    }
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|number| number as i64))
+        .ok_or_else(|| format!("KG {key} was not numeric"))
+}
+
+async fn health_revision(graph: &Graph, engagement: &str) -> Result<f64, String> {
+    let found = rows(
+        graph,
+        query("MATCH (n) WHERE n.engagement = $engagement RETURN coalesce(max(n.lastupdated), 0.0) AS rev")
+            .param("engagement", engagement),
+    )
+    .await?;
+    match found.first() {
+        Some(row) => health_f64(row, "rev"),
+        None => Ok(0.0),
+    }
+}
+
+async fn health_count(graph: &Graph, cypher: &str, engagement: &str) -> Result<i64, String> {
+    let found = rows(graph, query(cypher).param("engagement", engagement)).await?;
+    match found.first() {
+        Some(row) => health_i64(row, "c"),
+        None => Ok(0),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HealthMeasure {
+    revision: f64,
+    nodes: i64,
+    edges: i64,
+}
+
+trait HealthStore: Send + Sync {
+    fn ready<'a>(&'a self) -> Fut<'a, Result<(), String>>;
+    fn measure<'a>(&'a self, engagement: &'a str) -> Fut<'a, Result<HealthMeasure, String>>;
+}
+
+impl HealthStore for Neo4jStore {
+    fn ready<'a>(&'a self) -> Fut<'a, Result<(), String>> {
+        Box::pin(async move { self.graph().await.map(|_| ()) })
+    }
+
+    fn measure<'a>(&'a self, engagement: &'a str) -> Fut<'a, Result<HealthMeasure, String>> {
+        Box::pin(async move {
+            let graph = self.graph().await?;
+            Ok(HealthMeasure {
+                revision: health_revision(graph, engagement).await?,
+                nodes: health_count(
+                    graph,
+                    "MATCH (n) WHERE n.engagement = $engagement RETURN count(n) AS c",
+                    engagement,
+                )
+                .await?,
+                edges: health_count(
+                    graph,
+                    "MATCH ()-[r]->() WHERE r.engagement = $engagement RETURN count(r) AS c",
+                    engagement,
+                )
+                .await?,
+            })
+        })
+    }
+}
+
+async fn backend_health(state: &Value, store: &dyn HealthStore) -> Value {
+    let mut payload = json!({
+        "backend": "neo4j",
+        "ok": true,
+        "neo4j": neo4j_health_fields(),
+    });
+    let measured = async {
+        store.ready().await?;
+        let engagement = engagement(state)?;
+        store.measure(engagement).await
+    }
+    .await;
+    match measured {
+        Ok(measure) => {
+            payload["revision"] = json!(measure.revision);
+            payload["stats"] = json!({"nodes": measure.nodes, "edges": measure.edges});
+        }
+        Err(error) => {
+            payload["ok"] = json!(false);
+            payload["error"] = json!(error);
+        }
+    }
+    payload
+}
+
+fn health_tool_with_store(store: Arc<dyn HealthStore>) -> ToolRef {
+    tool_fn(
+        "kg_backend_health",
+        "Report KnowledgeGraph backend health/startup diagnostics.\n\nUse at session start (or when graph writes fail) to verify whether the configured backend is reachable and returning graph stats.",
+        json!({"type":"object","properties":{}}),
+        move |_args, runtime| {
+            let store = store.clone();
+            async move {
+                let _guard = KG_TOOL_LOCK.lock().await;
+                let payload = backend_health(&runtime.state, store.as_ref()).await;
+                Ok::<_, Fail>(Value::String(
+                    serde_json::to_string_pretty(&payload)
+                        .unwrap_or_else(|_| payload.to_string()),
+                ))
+            }
+        },
+    )
+    .into_ref()
+}
+
+pub fn health_tool() -> ToolRef {
+    health_tool_with_store(Arc::new(Neo4jStore::default()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,11 +921,377 @@ mod tests {
         assert!(engagement(&foreign).is_err());
         assert_eq!(store.0.lock().unwrap().len(), 1);
     }
+
+    static HEALTH_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    const HEALTH_ENV_KEYS: [&str; 4] = [
+        "DECEPTICON_NEO4J_URI",
+        "DECEPTICON_NEO4J_USER",
+        "DECEPTICON_NEO4J_PASSWORD",
+        "DECEPTICON_NEO4J_DATABASE",
+    ];
+
+    struct HealthEnv {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl HealthEnv {
+        fn apply(pairs: &[(&'static str, Option<&str>)]) -> Self {
+            let saved = HEALTH_ENV_KEYS
+                .iter()
+                .map(|key| (*key, std::env::var(key).ok()))
+                .collect();
+            for (key, value) in pairs {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(key, value) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for HealthEnv {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(key, value) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
+    }
+
+    struct FakeHealth {
+        ready: Result<(), String>,
+        measure: Result<HealthMeasure, String>,
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl FakeHealth {
+        fn ok(revision: f64, nodes: i64, edges: i64) -> Self {
+            Self {
+                ready: Ok(()),
+                measure: Ok(HealthMeasure {
+                    revision,
+                    nodes,
+                    edges,
+                }),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn fail_measure(error: &str) -> Self {
+            Self {
+                ready: Ok(()),
+                measure: Err(error.into()),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HealthStore for FakeHealth {
+        fn ready<'a>(&'a self) -> Fut<'a, Result<(), String>> {
+            Box::pin(async move { self.ready.clone() })
+        }
+
+        fn measure<'a>(&'a self, engagement: &'a str) -> Fut<'a, Result<HealthMeasure, String>> {
+            Box::pin(async move {
+                self.seen.lock().unwrap().push(engagement.into());
+                self.measure.clone()
+            })
+        }
+    }
+
+    fn health_json(text: &str) -> Value {
+        let start = text.find('{').expect("health json");
+        let end = text.rfind('}').expect("health json");
+        serde_json::from_str(&text[start..=end])
+            .unwrap_or_else(|error| panic!("health json {error}: {text:?}"))
+    }
+
+    async fn invoke_health(tool: ToolRef, extra: Value) -> String {
+        use quantum_agent_harness::prelude::{
+            BackendRef, GenericFakeChatModel, ModelInfo, StateBackend, messages,
+        };
+
+        use crate::{AgentBuild, build_agent};
+
+        let graph = build_agent(AgentBuild {
+            model: Arc::new(GenericFakeChatModel::new([
+                messages::ai(
+                    "",
+                    None,
+                    &[messages::ToolCall::new(
+                        "kg_backend_health",
+                        json!({}),
+                        "health-1",
+                    )],
+                ),
+                json!("Checked."),
+            ])),
+            role: "analyst".into(),
+            system_prompt: "Read graph health as data.".into(),
+            backend: Arc::new(StateBackend) as BackendRef,
+            subagents: vec![],
+            tools: vec![tool],
+            model_info: ModelInfo::default(),
+            step_budget: None,
+            budget: None,
+            sandbox_notification: None,
+            model_override: None,
+            run_controls: None,
+        })
+        .expect("graph");
+        let mut state = json!({"messages":[{"role":"user","content":"Check graph health"}]});
+        if let Some(fields) = extra.as_object() {
+            for (key, value) in fields {
+                state[key] = value.clone();
+            }
+        }
+        let output = Arc::new(graph).invoke(state).await.expect("invoke").value;
+        let message = output["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message.get("tool_call_id").and_then(Value::as_str) == Some("health-1"))
+            .unwrap();
+        messages::content_text(message)
+    }
+
+    #[test]
+    fn health_tool_stays_off_the_attached_five_name_list() {
+        assert_eq!(health_tool().name(), "kg_backend_health");
+        let names: Vec<_> = tools().iter().map(|tool| tool.name().to_owned()).collect();
+        assert_eq!(
+            names,
+            [
+                "kg_add_node",
+                "kg_add_edge",
+                "kg_query",
+                "kg_neighbors",
+                "kg_stats"
+            ]
+        );
+        assert!(!names.iter().any(|name| name == "kg_backend_health"));
+        assert_eq!(health_tool().args_schema()["properties"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn health_success_reports_unstripped_env_and_health_stats() {
+        let _lock = HEALTH_ENV.lock().await;
+        let _env = HealthEnv::apply(&[
+            ("DECEPTICON_NEO4J_URI", Some("  bolt://kg:7687  ")),
+            ("DECEPTICON_NEO4J_USER", Some(" neo4j ")),
+            ("DECEPTICON_NEO4J_PASSWORD", Some("secret-password-xyz")),
+            ("DECEPTICON_NEO4J_DATABASE", Some("  graphdb  ")),
+        ]);
+        let store = Arc::new(FakeHealth::ok(12.5, 3, 2));
+        let text = invoke_health(
+            health_tool_with_store(store.clone()),
+            json!({"engagement_name":"alpha","kg_engagement":"alpha"}),
+        )
+        .await;
+        assert!(!text.contains("secret-password-xyz"));
+        assert!(text.contains("\n  \"backend\""));
+        let payload = health_json(&text);
+        assert_eq!(payload["backend"], "neo4j");
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["neo4j"]["uri"], "  bolt://kg:7687  ");
+        assert_eq!(payload["neo4j"]["user"], " neo4j ");
+        assert_eq!(payload["neo4j"]["database"], "  graphdb  ");
+        assert!(payload["neo4j"].get("password").is_none());
+        assert_eq!(payload["revision"].as_f64(), Some(12.5));
+        assert_eq!(payload["stats"], json!({"nodes": 3, "edges": 2}));
+        assert_eq!(
+            payload["stats"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["nodes", "edges"]
+        );
+        assert!(payload.get("error").is_none());
+        assert_eq!(store.seen.lock().unwrap().as_slice(), ["alpha"]);
+    }
+
+    #[tokio::test]
+    async fn health_empty_graph_revision_is_zero_point_zero() {
+        let _lock = HEALTH_ENV.lock().await;
+        let _env = HealthEnv::apply(&[
+            ("DECEPTICON_NEO4J_URI", Some("bolt://kg:7687")),
+            ("DECEPTICON_NEO4J_USER", Some("neo4j")),
+            ("DECEPTICON_NEO4J_PASSWORD", Some("secret-password-xyz")),
+            ("DECEPTICON_NEO4J_DATABASE", Some("")),
+        ]);
+        let text = invoke_health(
+            health_tool_with_store(Arc::new(FakeHealth::ok(0.0, 0, 0))),
+            json!({"engagement_name":"alpha","kg_engagement":"alpha"}),
+        )
+        .await;
+        assert!(text.contains("\"revision\": 0.0"));
+        let payload = health_json(&text);
+        assert_eq!(payload["neo4j"]["database"], "");
+        assert_eq!(payload["stats"], json!({"nodes": 0, "edges": 0}));
+    }
+
+    #[tokio::test]
+    async fn health_measure_failure_omits_revision_and_stats() {
+        let _lock = HEALTH_ENV.lock().await;
+        let _env = HealthEnv::apply(&[
+            ("DECEPTICON_NEO4J_URI", Some("bolt://kg:7687")),
+            ("DECEPTICON_NEO4J_USER", Some("neo4j")),
+            ("DECEPTICON_NEO4J_PASSWORD", Some("secret-password-xyz")),
+            ("DECEPTICON_NEO4J_DATABASE", None),
+        ]);
+        let text = invoke_health(
+            health_tool_with_store(Arc::new(FakeHealth::fail_measure("stats failed"))),
+            json!({"engagement_name":"alpha","kg_engagement":"alpha"}),
+        )
+        .await;
+        assert!(!text.contains("secret-password-xyz"));
+        assert!(!text.contains("knowledge_graph_unavailable"));
+        let payload = health_json(&text);
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["error"], "stats failed");
+        assert_eq!(payload["neo4j"]["database"], "neo4j");
+        assert!(payload.get("revision").is_none());
+        assert!(payload.get("stats").is_none());
+    }
+
+    #[tokio::test]
+    async fn health_missing_engagement_is_ok_false() {
+        let store = Arc::new(FakeHealth::ok(1.0, 1, 1));
+        let text = invoke_health(health_tool_with_store(store.clone()), json!({})).await;
+        let payload = health_json(&text);
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["error"], "kg_engagement is not set on agent state");
+        assert!(payload.get("revision").is_none());
+        assert!(payload.get("stats").is_none());
+        assert!(store.seen.lock().unwrap().is_empty());
+        assert!(!text.contains("knowledge_graph_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn health_mismatched_engagement_is_ok_false() {
+        let store = Arc::new(FakeHealth::ok(1.0, 1, 1));
+        let text = invoke_health(
+            health_tool_with_store(store.clone()),
+            json!({"engagement_name":"alpha","kg_engagement":"beta"}),
+        )
+        .await;
+        let payload = health_json(&text);
+        assert_eq!(payload["ok"], false);
+        assert_eq!(
+            payload["error"],
+            "kg_engagement does not match engagement_name"
+        );
+        assert!(store.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn health_missing_neo4j_env_returns_health_object() {
+        let _lock = HEALTH_ENV.lock().await;
+        let _env = HealthEnv::apply(&[
+            ("DECEPTICON_NEO4J_URI", None),
+            ("DECEPTICON_NEO4J_USER", None),
+            ("DECEPTICON_NEO4J_PASSWORD", None),
+            ("DECEPTICON_NEO4J_DATABASE", None),
+        ]);
+        let text = invoke_health(
+            health_tool(),
+            json!({"engagement_name":"alpha","kg_engagement":"alpha"}),
+        )
+        .await;
+        assert!(!text.contains("knowledge_graph_unavailable"));
+        let payload = health_json(&text);
+        assert_eq!(payload["backend"], "neo4j");
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["neo4j"]["uri"], "");
+        assert_eq!(payload["neo4j"]["user"], "");
+        assert_eq!(payload["neo4j"]["database"], "neo4j");
+        assert_eq!(payload["error"], "missing required DECEPTICON_NEO4J_URI");
+        assert!(payload.get("revision").is_none());
+        assert!(payload.get("stats").is_none());
+    }
+
+    #[tokio::test]
+    async fn health_whitespace_uri_is_reported_unstripped_and_fails() {
+        let _lock = HEALTH_ENV.lock().await;
+        let _env = HealthEnv::apply(&[
+            ("DECEPTICON_NEO4J_URI", Some("   ")),
+            ("DECEPTICON_NEO4J_USER", Some("neo4j")),
+            ("DECEPTICON_NEO4J_PASSWORD", Some("secret-password-xyz")),
+            ("DECEPTICON_NEO4J_DATABASE", Some("neo4j")),
+        ]);
+        let text = invoke_health(
+            health_tool(),
+            json!({"engagement_name":"alpha","kg_engagement":"alpha"}),
+        )
+        .await;
+        assert!(!text.contains("secret-password-xyz"));
+        let payload = health_json(&text);
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["neo4j"]["uri"], "   ");
+        assert_eq!(payload["error"], "missing required DECEPTICON_NEO4J_URI");
+    }
 }
 
 #[cfg(test)]
 mod live_tests {
     use super::*;
+    use quantum_agent_harness::prelude::{
+        BackendRef, GenericFakeChatModel, ModelInfo, StateBackend, messages,
+    };
+
+    use crate::{AgentBuild, build_agent};
+
+    async fn invoke_live_health(engagement: &str) -> String {
+        let graph = build_agent(AgentBuild {
+            model: Arc::new(GenericFakeChatModel::new([
+                messages::ai(
+                    "",
+                    None,
+                    &[messages::ToolCall::new(
+                        "kg_backend_health",
+                        json!({}),
+                        "health-live-1",
+                    )],
+                ),
+                json!("Checked."),
+            ])),
+            role: "analyst".into(),
+            system_prompt: "Read graph health as data.".into(),
+            backend: Arc::new(StateBackend) as BackendRef,
+            subagents: vec![],
+            tools: vec![health_tool()],
+            model_info: ModelInfo::default(),
+            step_budget: None,
+            budget: None,
+            sandbox_notification: None,
+            model_override: None,
+            run_controls: None,
+        })
+        .expect("graph");
+        let output = Arc::new(graph)
+            .invoke(json!({
+                "messages":[{"role":"user","content":"Check graph health"}],
+                "engagement_name": engagement,
+                "kg_engagement": engagement,
+            }))
+            .await
+            .expect("invoke")
+            .value;
+        let message = output["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| {
+                message.get("tool_call_id").and_then(Value::as_str) == Some("health-live-1")
+            })
+            .unwrap();
+        messages::content_text(message)
+    }
 
     #[tokio::test]
     #[ignore = "requires DECEPTICON_NEO4J_* and an isolated live Neo4j database"]
@@ -946,6 +1455,101 @@ mod live_tests {
             right_high["nodes"][0]["id"],
             legacy_id("Vulnerability", "right-critical")
         );
+
+        let graph = store.graph().await.unwrap();
+        graph
+            .run(
+                query("MATCH (n) WHERE n.engagement IN [$left, $right] DETACH DELETE n")
+                    .param("left", left.as_str())
+                    .param("right", right.as_str()),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DECEPTICON_NEO4J_* and an isolated live Neo4j database"]
+    async fn health_reads_engagement_revision_and_node_edge_counts() {
+        let store = Neo4jStore::default();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let left = format!("kg-health-left-{suffix}");
+        let right = format!("kg-health-right-{suffix}");
+        let empty = backend_health(
+            &json!({"engagement_name": left, "kg_engagement": left}),
+            &store,
+        )
+        .await;
+        assert_eq!(empty["ok"], true);
+        assert_eq!(empty["stats"], json!({"nodes": 0, "edges": 0}));
+        assert_eq!(empty["revision"].as_f64(), Some(0.0));
+        assert!(empty["stats"].get("node.Host").is_none());
+        assert!(empty["neo4j"].get("password").is_none());
+
+        let node = Operation::AddNode {
+            kind: "Host".into(),
+            label: "health host".into(),
+            key: "health-host".into(),
+            id: legacy_id("Host", "health-host"),
+            props: Map::new(),
+        };
+        store.execute(&left, &node).await.unwrap();
+        store.execute(&right, &node).await.unwrap();
+        let peer = Operation::AddNode {
+            kind: "Host".into(),
+            label: "health peer".into(),
+            key: "health-peer".into(),
+            id: legacy_id("Host", "health-peer"),
+            props: Map::new(),
+        };
+        store.execute(&left, &peer).await.unwrap();
+        let edge = Operation::AddEdge {
+            src: legacy_id("Host", "health-host"),
+            dst: legacy_id("Host", "health-peer"),
+            kind: "REACHES".into(),
+            id: edge_id(
+                &legacy_id("Host", "health-host"),
+                "REACHES",
+                &legacy_id("Host", "health-peer"),
+            ),
+            weight: 1.0,
+        };
+        store.execute(&left, &edge).await.unwrap();
+
+        let left_health = backend_health(
+            &json!({"engagement_name": left, "kg_engagement": left}),
+            &store,
+        )
+        .await;
+        assert_eq!(left_health["ok"], true);
+        assert_eq!(left_health["stats"], json!({"nodes": 2, "edges": 1}));
+        assert!(left_health["revision"].as_f64().unwrap() > 0.0);
+        assert_eq!(
+            left_health["stats"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["nodes", "edges"]
+        );
+
+        let right_health = backend_health(
+            &json!({"engagement_name": right, "kg_engagement": right}),
+            &store,
+        )
+        .await;
+        assert_eq!(right_health["ok"], true);
+        assert_eq!(right_health["stats"], json!({"nodes": 1, "edges": 0}));
+
+        let live_text = invoke_live_health(&left).await;
+        let start = live_text.find('{').expect("live health json");
+        let end = live_text.rfind('}').expect("live health json");
+        let live_payload: Value = serde_json::from_str(&live_text[start..=end]).unwrap();
+        assert_eq!(live_payload["ok"], true);
+        assert_eq!(live_payload["backend"], "neo4j");
+        assert_eq!(live_payload["stats"], json!({"nodes": 2, "edges": 1}));
+        assert!(!live_text.contains("decepticon-graph"));
+        assert!(live_payload["neo4j"].get("password").is_none());
 
         let graph = store.graph().await.unwrap();
         graph
