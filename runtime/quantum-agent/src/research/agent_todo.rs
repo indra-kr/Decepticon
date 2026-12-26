@@ -312,7 +312,7 @@ fn bound_workspace(state: &Value) -> Option<&Path> {
 fn create_todo_tool() -> ToolRef {
     tool_fn(
         "create_todo",
-        "Create a TODO item for the calling agent.\n\nWHEN TO USE: When you identify a task to track, a test to run, an endpoint to revisit, a finding to verify later.\n\nArgs:\n    description: What needs to be done\n    agent_name: The agent creating this task (defaults to 'default')\n    priority: One of: low, medium, high, critical",
+        "Create a TODO item for the calling agent.\n\nWHEN TO USE: When you identify a task to track — a test to run,\nan endpoint to revisit, a finding to verify later.\n\nArgs:\n    description: What needs to be done\n    agent_name: The agent creating this task (defaults to 'default')\n    priority: One of: low, medium, high, critical",
         json!({
             "type": "object",
             "properties": {
@@ -514,6 +514,22 @@ mod tests {
                 tool.name()
             );
         }
+        assert_eq!(
+            exported[0].description(),
+            "Create a TODO item for the calling agent.\n\nWHEN TO USE: When you identify a task to track — a test to run,\nan endpoint to revisit, a finding to verify later.\n\nArgs:\n    description: What needs to be done\n    agent_name: The agent creating this task (defaults to 'default')\n    priority: One of: low, medium, high, critical"
+        );
+        assert_eq!(
+            exported[1].description(),
+            "List task items for an agent.\n\nArgs:\n    agent_name: The agent whose TODOs to list\n    show_done: Include completed TODOs (default False)"
+        );
+        assert_eq!(
+            exported[2].description(),
+            "Mark a TODO item as completed.\n\nArgs:\n    todo_id: The ID of the task to complete\n    agent_name: The agent that owns the TODO"
+        );
+        assert_eq!(
+            exported[3].description(),
+            "Delete a TODO item.\n\nArgs:\n    todo_id: The ID of the task to delete\n    agent_name: The agent that owns the TODO"
+        );
     }
 
     #[test]
