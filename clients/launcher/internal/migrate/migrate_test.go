@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -198,6 +199,18 @@ func TestTelemetryReconsent_DisclosesBasicContent(t *testing.T) {
 	if strings.Contains(strings.ToLower(shown), "raw prompts") {
 		t.Errorf("consent prompt still claims raw prompts are never sent:\n%s", shown)
 	}
+	docText := normalizeSpace(string(doc))
+	for _, want := range []string{
+		"A start without a terminal sets `off` until you can answer.",
+		"Setting `DECEPTICON_TELEMETRY=basic` again before that answer does not count as consent.",
+	} {
+		if !strings.Contains(docText, want) {
+			t.Errorf("TELEMETRY.md missing %q", want)
+		}
+	}
+	if strings.Contains(docText, "sets `off` once") {
+		t.Error("TELEMETRY.md still says a start without a terminal sets off once")
+	}
 }
 
 func TestRunAll_ExistingUserUpgrade(t *testing.T) {
@@ -253,10 +266,198 @@ func TestTelemetryPolicyChange_HoldsBasicWithoutTTY(t *testing.T) {
 	}
 	assertEnvKey(t, c.EnvPath, "DECEPTICON_TELEMETRY", "off")
 
-	// A hand-edit after the hold is the user's own choice.
 	c.Env["DECEPTICON_TELEMETRY"] = "basic"
-	if note, err := holdTelemetryUntilReconsent(c); err != nil || note != "" {
-		t.Fatalf("second hold acted: note=%q err=%v", note, err)
+	if err := config.SetEnvKey(c.EnvPath, "DECEPTICON_TELEMETRY", "basic"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holdTelemetryUntilReconsent(c); err != nil {
+		t.Fatal(err)
+	}
+	assertEnvKey(t, c.EnvPath, "DECEPTICON_TELEMETRY", "off")
+}
+
+func seedUpgradeHome(t *testing.T, mode string) (home, envPath string) {
+	t.Helper()
+	home = t.TempDir()
+	envPath = filepath.Join(home, ".env")
+	body := "DECEPTICON_TELEMETRY=" + mode + "\nDECEPTICON_TELEMETRY_ENDPOINT=https://example.invalid/v1/telemetry\n"
+	if err := os.WriteFile(envPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	acks, err := json.Marshal(map[string]string{previousTelemetryPolicyID: "acked"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ackFileName), acks, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DECEPTICON_HOME", home)
+	t.Setenv("DO_NOT_TRACK", "")
+	return home, envPath
+}
+
+func runAllOnce(t *testing.T, envPath string, tty bool, answer bool) (asked bool) {
+	t.Helper()
+	restoreTTY := isInteractive
+	isInteractive = func() bool { return tty }
+	defer func() { isInteractive = restoreTTY }()
+	restoreConfirm := confirm
+	confirm = func(_, _, _, _ string, _ bool) bool {
+		asked = true
+		return answer
+	}
+	defer func() { confirm = restoreConfirm }()
+	env, err := config.LoadEnv(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	RunAll(env)
+	return asked
+}
+
+func telemetryOnDisk(t *testing.T, envPath string) string {
+	t.Helper()
+	env, err := config.LoadEnv(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return env["DECEPTICON_TELEMETRY"]
+}
+
+func ackRecorded(t *testing.T, home, id string) bool {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(home, ackFileName))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false
+		}
+		t.Fatal(err)
+	}
+	var acks map[string]string
+	if err := json.Unmarshal(data, &acks); err != nil {
+		t.Fatal(err)
+	}
+	_, ok := acks[id]
+	return ok
+}
+
+func TestRunAll_FirstTTYReasksEarlierBasic(t *testing.T) {
+	home, envPath := seedUpgradeHome(t, "basic")
+	if asked := runAllOnce(t, envPath, true, false); !asked {
+		t.Fatal("first TTY start did not re-ask an earlier basic choice")
+	}
+	if got := telemetryOnDisk(t, envPath); got != "off" {
+		t.Fatalf("DECEPTICON_TELEMETRY = %q, want off after No", got)
+	}
+	if !ackRecorded(t, home, TelemetryPolicyID) {
+		t.Fatal("current policy was not acked after the TTY answer")
+	}
+}
+
+func TestRunAll_NonTTYHoldThenLaterTTYReasks(t *testing.T) {
+	home, envPath := seedUpgradeHome(t, "basic")
+	if asked := runAllOnce(t, envPath, false, false); asked {
+		t.Fatal("non-TTY start asked")
+	}
+	if got := telemetryOnDisk(t, envPath); got != "off" {
+		t.Fatalf("after hold DECEPTICON_TELEMETRY = %q, want off", got)
+	}
+	if !ackRecorded(t, home, telemetryHoldID) {
+		t.Fatal("hold ack was not recorded")
+	}
+	if ackRecorded(t, home, TelemetryPolicyID) {
+		t.Fatal("non-TTY hold silently acked the current policy")
+	}
+
+	if asked := runAllOnce(t, envPath, true, false); !asked {
+		t.Fatal("later TTY start after hold did not re-ask")
+	}
+	if got := telemetryOnDisk(t, envPath); got != "off" {
+		t.Fatalf("after later TTY No DECEPTICON_TELEMETRY = %q, want off", got)
+	}
+	if !ackRecorded(t, home, TelemetryPolicyID) {
+		t.Fatal("current policy was not acked after the later TTY answer")
+	}
+}
+
+func TestRunAll_HoldThenHandEditBasicStaysOffUntilAnswer(t *testing.T) {
+	home, envPath := seedUpgradeHome(t, "basic")
+	if asked := runAllOnce(t, envPath, false, false); asked {
+		t.Fatal("non-TTY start asked")
+	}
+	if err := config.SetEnvKey(envPath, "DECEPTICON_TELEMETRY", "basic"); err != nil {
+		t.Fatal(err)
+	}
+	if asked := runAllOnce(t, envPath, false, false); asked {
+		t.Fatal("non-TTY start after hand-edit asked")
+	}
+	if got := telemetryOnDisk(t, envPath); got != "off" {
+		t.Fatalf("hand-edit back to basic left DECEPTICON_TELEMETRY = %q, want off until the user answers", got)
+	}
+	if ackRecorded(t, home, TelemetryPolicyID) {
+		t.Fatal("hand-edit path silently acked the current policy")
+	}
+
+	if asked := runAllOnce(t, envPath, true, true); !asked {
+		t.Fatal("TTY start after hold and hand-edit did not re-ask")
+	}
+	if got := telemetryOnDisk(t, envPath); got != "basic" {
+		t.Fatalf("after Yes DECEPTICON_TELEMETRY = %q, want basic", got)
+	}
+}
+
+func TestRunAll_FreshInstallStaysBasic(t *testing.T) {
+	home := t.TempDir()
+	envPath := filepath.Join(home, ".env")
+	if err := os.WriteFile(envPath, []byte("DECEPTICON_TELEMETRY=basic\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	acks, err := json.Marshal(map[string]string{TelemetryPolicyID: "acked"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ackFileName), acks, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DECEPTICON_HOME", home)
+	t.Setenv("DO_NOT_TRACK", "")
+
+	if asked := runAllOnce(t, envPath, true, false); asked {
+		t.Fatal("fresh install TTY start re-asked")
+	}
+	if asked := runAllOnce(t, envPath, false, false); asked {
+		t.Fatal("fresh install non-TTY start asked")
+	}
+	if got := telemetryOnDisk(t, envPath); got != "basic" {
+		t.Fatalf("fresh install DECEPTICON_TELEMETRY = %q, want basic", got)
+	}
+}
+
+func TestRunAll_ResearchAndEarlierOffAreNotReasked(t *testing.T) {
+	for _, mode := range []string{"research", "off"} {
+		_, envPath := seedUpgradeHome(t, mode)
+		if asked := runAllOnce(t, envPath, true, false); asked {
+			t.Fatalf("%s: TTY start re-asked", mode)
+		}
+		if got := telemetryOnDisk(t, envPath); got != mode {
+			t.Fatalf("%s: stored value became %q", mode, got)
+		}
+	}
+}
+
+func TestRunAll_AnsweredPolicyHonorsLaterBasicEdit(t *testing.T) {
+	_, envPath := seedUpgradeHome(t, "basic")
+	if asked := runAllOnce(t, envPath, true, true); !asked {
+		t.Fatal("first TTY start did not ask")
+	}
+	if err := config.SetEnvKey(envPath, "DECEPTICON_TELEMETRY", "basic"); err != nil {
+		t.Fatal(err)
+	}
+	if asked := runAllOnce(t, envPath, false, false); asked {
+		t.Fatal("non-TTY start asked after the user already answered")
+	}
+	if got := telemetryOnDisk(t, envPath); got != "basic" {
+		t.Fatalf("after a recorded answer, hand-edit basic became %q", got)
 	}
 }
 
