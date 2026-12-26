@@ -3,7 +3,7 @@ use std::net::Ipv4Addr;
 
 use openshell_sdk::raw::proto::{
     FilesystemPolicy, NetworkBinary, NetworkEndpoint, NetworkPolicyRule, NetworkTlsMode,
-    SandboxPolicy,
+    ProcessPolicy, SandboxPolicy,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -86,6 +86,7 @@ pub fn compile() -> PublicWebPolicy {
             "include_workdir": true,
             "read_write": ["/dev/ptmx", "/dev/tty", "/dev/pts"]
         },
+        "process": {"run_as_user": "1000", "run_as_group": "1000"},
         "network_policies": {
             "public_web": {
                 "name": "public-web-read",
@@ -115,6 +116,10 @@ pub fn compile() -> PublicWebPolicy {
             include_workdir: true,
             read_write: vec!["/dev/ptmx".into(), "/dev/tty".into(), "/dev/pts".into()],
             ..Default::default()
+        }),
+        process: Some(ProcessPolicy {
+            run_as_user: "1000".into(),
+            run_as_group: "1000".into(),
         }),
         network_policies: HashMap::from([(
             "public_web".into(),
@@ -150,12 +155,24 @@ mod tests {
             serde_json::json!([{"path": "/usr/local/bin/decepticon-sandbox-web"}]);
         assert_eq!(compiled.document, expected);
         assert_eq!(
+            compiled.document["process"],
+            serde_json::json!({"run_as_user": "1000", "run_as_group": "1000"})
+        );
+        assert_eq!(
+            compiled
+                .proto
+                .process
+                .as_ref()
+                .map(|process| (process.run_as_user.as_str(), process.run_as_group.as_str())),
+            Some(("1000", "1000"))
+        );
+        assert_eq!(
             compiled.document["network_policies"]["public_web"]["endpoints"][0]["allowed_ips"],
             serde_json::json!(cidrs)
         );
         assert_eq!(
             compiled.canonical_hash,
-            "74aee5e230ee832a754846fed95823ff90e25a562a4cc37a458496201f70750e"
+            "75ebf2a7ddffb1eec5ef426bda534963df196fe10403d790e2069e94fb0d2b79"
         );
         assert_eq!(cidrs.len(), 116);
         for forbidden in ["127.0.0.1", "169.254.169.254", "192.168.1.1", "198.19.0.1"] {

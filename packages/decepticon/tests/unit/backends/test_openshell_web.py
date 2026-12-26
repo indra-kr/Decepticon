@@ -59,6 +59,7 @@ def test_public_web_policy_excludes_non_public_addresses() -> None:
     assert policy["network_policies"]["public_web"]["binaries"] == [
         {"path": "/usr/bin/python3.*"},
     ]
+    assert policy["process"] == {"run_as_user": "1000", "run_as_group": "1000"}
 
 
 def test_public_web_policy_converts_with_actual_openshell_sdk() -> None:
@@ -73,6 +74,8 @@ def test_public_web_policy_converts_with_actual_openshell_sdk() -> None:
     assert tls_enum is not None
     assert endpoint.tls == tls_enum.values_by_name["NETWORK_TLS_MODE_SKIP"].number
     assert spec.policy.network_policies["public_web"].endpoints[1].host == _PUBLIC_DOH_HOST
+    assert spec.policy.process.run_as_user == "1000"
+    assert spec.policy.process.run_as_group == "1000"
 
 
 class _FakeClient:
