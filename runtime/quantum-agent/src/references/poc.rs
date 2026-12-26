@@ -529,6 +529,9 @@ pub(crate) fn invalidate_cache_for_root(root: &Path) {
     let _ = super::generation::publish(root, MRXN);
     if let Ok(root) = root.canonicalize() {
         cache.entries.remove(&root);
+        forget_persisted_index(&root);
+    } else {
+        forget_persisted_index(root);
     }
 }
 
@@ -926,6 +929,80 @@ mod tests {
         assert!(cached.iter().any(|url| url == "https://example.test/after"));
         assert!(!cached.iter().any(|url| url == "https://example.test/one"));
         assert!(!cached.iter().any(|url| url == "https://example.test/two"));
+    }
+
+    fn persisted_poc_urls(root: &Path) -> String {
+        fs::read_to_string(root.join(INDEX_FILE)).unwrap_or_default()
+    }
+
+    #[test]
+    fn published_invalidation_drops_pre_update_poc_index_before_later_lookup() {
+        let root = trickest_only_fixture();
+        let first = lookup_poc("CVE-2024-12345", Some(root.path()));
+        assert!(first.iter().any(|url| url == "https://example.test/one"));
+        assert!(first.iter().any(|url| url == "https://example.test/two"));
+        assert!(persisted_poc_urls(root.path()).contains("https://example.test/one"));
+        fs::write(
+            root.path().join("trickest-cve/2024/CVE-2024-12345.md"),
+            "https://example.test/after\n",
+        )
+        .unwrap();
+        invalidate_cache_for_root(root.path());
+        let disk = persisted_poc_urls(root.path());
+        let loaded = load_index(root.path()).lookup("CVE-2024-12345");
+        assert!(
+            !disk.contains("https://example.test/one")
+                && !disk.contains("https://example.test/two"),
+            "poc_index.json still held the pre-update generation: {disk}"
+        );
+        assert!(
+            !loaded.iter().any(|url| url == "https://example.test/one")
+                && !loaded.iter().any(|url| url == "https://example.test/two"),
+            "load_index still returned the pre-update generation: {loaded:?}"
+        );
+        let later = lookup_poc("CVE-2024-12345", Some(root.path()));
+        assert_eq!(later, ["https://example.test/after"]);
+        let disk_after = persisted_poc_urls(root.path());
+        assert!(disk_after.contains("https://example.test/after"));
+        assert!(!disk_after.contains("https://example.test/one"));
+    }
+
+    #[test]
+    fn published_invalidation_during_return_pause_drops_pre_update_poc_index() {
+        let root = trickest_only_fixture();
+        let markdown = root.path().join("trickest-cve/2024/CVE-2024-12345.md");
+        let _pause = crate::references::install_reference_return_pause(root.path());
+        let loader_root = root.path().to_path_buf();
+        let loader = std::thread::spawn(move || lookup_poc("CVE-2024-12345", Some(&loader_root)));
+        crate::references::wait_for_reference_return_pause();
+        assert!(persisted_poc_urls(root.path()).contains("https://example.test/one"));
+        fs::write(&markdown, "https://example.test/after\n").unwrap();
+        invalidate_cache_for_root(root.path());
+        let disk = persisted_poc_urls(root.path());
+        let loaded = load_index(root.path()).lookup("CVE-2024-12345");
+        assert!(
+            !disk.contains("https://example.test/one")
+                && !disk.contains("https://example.test/two"),
+            "poc_index.json still held the pre-update generation during the return pause: {disk}"
+        );
+        assert!(
+            !loaded.iter().any(|url| url == "https://example.test/one")
+                && !loaded.iter().any(|url| url == "https://example.test/two"),
+            "load_index still returned the pre-update generation during the return pause: {loaded:?}"
+        );
+        crate::references::release_reference_return_pause();
+        let racing = loader.join().expect("racing poc lookup");
+        assert!(
+            racing == ["https://example.test/one", "https://example.test/two"]
+                || racing == ["https://example.test/after"],
+            "racing return mixed generations: {racing:?}"
+        );
+        let later = lookup_poc("CVE-2024-12345", Some(root.path()));
+        assert_eq!(later, ["https://example.test/after"]);
+        let disk_after = persisted_poc_urls(root.path());
+        assert!(disk_after.contains("https://example.test/after"));
+        assert!(!disk_after.contains("https://example.test/one"));
+        assert!(!disk_after.contains("https://example.test/two"));
     }
 
     #[test]
