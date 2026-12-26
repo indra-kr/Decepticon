@@ -4,6 +4,7 @@ pub mod bugcrowd;
 pub mod ci_gate;
 pub mod cvss;
 pub mod executive;
+pub mod finding_dedupe;
 pub mod hackerone;
 pub mod kg;
 pub mod quality;
