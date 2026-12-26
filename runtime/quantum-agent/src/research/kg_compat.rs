@@ -268,6 +268,7 @@ trait Store: Send + Sync {
 #[derive(Default)]
 struct Neo4jStore {
     graph: OnceCell<Graph>,
+    health_graph: OnceCell<Graph>,
 }
 
 impl Neo4jStore {
@@ -298,6 +299,105 @@ impl Neo4jStore {
             })
             .await
     }
+
+    async fn health_graph(&self) -> Result<&Graph, String> {
+        self.health_graph
+            .get_or_try_init(|| async {
+                let config = health_connect_config()?;
+                let uri = config.0.clone();
+                let built = ConfigBuilder::default()
+                    .uri(config.0)
+                    .user(config.1)
+                    .password(config.2)
+                    .db(config.3)
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                let graph = Graph::connect(built)
+                    .await
+                    .map_err(|error| map_health_connect_error(&uri, &error.to_string()))?;
+                graph
+                    .run(query("RETURN 1"))
+                    .await
+                    .map_err(|error| map_health_connect_error(&uri, &error.to_string()))?;
+                Ok(graph)
+            })
+            .await
+    }
+}
+
+fn stripped_env(key: &str, default: &str) -> String {
+    std::env::var(key)
+        .unwrap_or_else(|_| default.to_owned())
+        .trim()
+        .to_owned()
+}
+
+fn health_connect_config() -> Result<(String, String, String, String), String> {
+    let uri = stripped_env("DECEPTICON_NEO4J_URI", "");
+    let user = stripped_env("DECEPTICON_NEO4J_USER", "");
+    let password = stripped_env("DECEPTICON_NEO4J_PASSWORD", "");
+    let database = {
+        let value = stripped_env("DECEPTICON_NEO4J_DATABASE", "neo4j");
+        if value.is_empty() {
+            "neo4j".to_owned()
+        } else {
+            value
+        }
+    };
+    let mut missing = Vec::new();
+    if uri.is_empty() {
+        missing.push("DECEPTICON_NEO4J_URI");
+    }
+    if user.is_empty() {
+        missing.push("DECEPTICON_NEO4J_USER");
+    }
+    if password.is_empty() {
+        missing.push("DECEPTICON_NEO4J_PASSWORD");
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "KGStore missing required env vars: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok((uri, user, password, database))
+}
+
+fn map_health_connect_error(uri: &str, error: &str) -> String {
+    if !(error.contains("Connection refused") || error.contains("os error 111")) {
+        return error.to_owned();
+    }
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return error.to_owned();
+    };
+    let Some(host) = parsed.host_str() else {
+        return error.to_owned();
+    };
+    if host.parse::<std::net::Ipv4Addr>().is_err() {
+        return error.to_owned();
+    }
+    let port = parsed.port().unwrap_or(7687);
+    format!(
+        "Couldn't connect to {host}:{port} (resolved to ('{host}:{port}',)):\nFailed to establish connection to ResolvedIPv4Address(('{host}', {port})) (reason [Errno 111] Connection refused)"
+    )
+}
+
+fn health_engagement(state: &Value) -> &str {
+    if let Some(name) = state
+        .get("engagement_name")
+        .and_then(Value::as_str)
+        .filter(|label| !label.is_empty())
+    {
+        return name;
+    }
+    if let Some(label) = state
+        .get("kg_engagement")
+        .and_then(Value::as_str)
+        .filter(|label| !label.is_empty())
+    {
+        return label;
+    }
+    "legacy"
 }
 
 async fn rows(graph: &Graph, statement: neo4rs::Query) -> Result<Vec<Row>, String> {
@@ -706,26 +806,30 @@ trait HealthStore: Send + Sync {
 
 impl HealthStore for Neo4jStore {
     fn ready<'a>(&'a self) -> Fut<'a, Result<(), String>> {
-        Box::pin(async move { self.graph().await.map(|_| ()) })
+        Box::pin(async move { self.health_graph().await.map(|_| ()) })
     }
 
     fn measure<'a>(&'a self, engagement: &'a str) -> Fut<'a, Result<HealthMeasure, String>> {
         Box::pin(async move {
-            let graph = self.graph().await?;
+            let graph = self.health_graph().await?;
+            let uri = stripped_env("DECEPTICON_NEO4J_URI", "");
+            let map = |error: String| map_health_connect_error(&uri, &error);
             Ok(HealthMeasure {
-                revision: health_revision(graph, engagement).await?,
+                revision: health_revision(graph, engagement).await.map_err(map)?,
                 nodes: health_count(
                     graph,
                     "MATCH (n) WHERE n.engagement = $engagement RETURN count(n) AS c",
                     engagement,
                 )
-                .await?,
+                .await
+                .map_err(map)?,
                 edges: health_count(
                     graph,
                     "MATCH ()-[r]->() WHERE r.engagement = $engagement RETURN count(r) AS c",
                     engagement,
                 )
-                .await?,
+                .await
+                .map_err(map)?,
             })
         })
     }
@@ -739,8 +843,7 @@ async fn backend_health(state: &Value, store: &dyn HealthStore) -> Value {
     });
     let measured = async {
         store.ready().await?;
-        let engagement = engagement(state)?;
-        store.measure(engagement).await
+        store.measure(health_engagement(state)).await
     }
     .await;
     match measured {
@@ -1160,20 +1263,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_missing_engagement_is_ok_false() {
+    async fn health_missing_engagement_reads_legacy() {
         let store = Arc::new(FakeHealth::ok(1.0, 1, 1));
         let text = invoke_health(health_tool_with_store(store.clone()), json!({})).await;
         let payload = health_json(&text);
-        assert_eq!(payload["ok"], false);
-        assert_eq!(payload["error"], "kg_engagement is not set on agent state");
-        assert!(payload.get("revision").is_none());
-        assert!(payload.get("stats").is_none());
-        assert!(store.seen.lock().unwrap().is_empty());
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["revision"].as_f64(), Some(1.0));
+        assert_eq!(payload["stats"], json!({"nodes": 1, "edges": 1}));
+        assert_eq!(store.seen.lock().unwrap().as_slice(), ["legacy"]);
         assert!(!text.contains("knowledge_graph_unavailable"));
     }
 
     #[tokio::test]
-    async fn health_mismatched_engagement_is_ok_false() {
+    async fn health_mismatched_engagement_uses_engagement_name() {
         let store = Arc::new(FakeHealth::ok(1.0, 1, 1));
         let text = invoke_health(
             health_tool_with_store(store.clone()),
@@ -1181,12 +1283,9 @@ mod tests {
         )
         .await;
         let payload = health_json(&text);
-        assert_eq!(payload["ok"], false);
-        assert_eq!(
-            payload["error"],
-            "kg_engagement does not match engagement_name"
-        );
-        assert!(store.seen.lock().unwrap().is_empty());
+        assert_eq!(payload["ok"], true);
+        assert_eq!(store.seen.lock().unwrap().as_slice(), ["alpha"]);
+        assert!(payload.get("error").is_none());
     }
 
     #[tokio::test]
@@ -1210,9 +1309,34 @@ mod tests {
         assert_eq!(payload["neo4j"]["uri"], "");
         assert_eq!(payload["neo4j"]["user"], "");
         assert_eq!(payload["neo4j"]["database"], "neo4j");
-        assert_eq!(payload["error"], "missing required DECEPTICON_NEO4J_URI");
+        assert_eq!(
+            payload["error"],
+            "KGStore missing required env vars: DECEPTICON_NEO4J_URI, DECEPTICON_NEO4J_USER, DECEPTICON_NEO4J_PASSWORD"
+        );
         assert!(payload.get("revision").is_none());
         assert!(payload.get("stats").is_none());
+    }
+
+    #[tokio::test]
+    async fn health_missing_user_and_password_list_python_env_names() {
+        let _lock = HEALTH_ENV.lock().await;
+        let _env = HealthEnv::apply(&[
+            ("DECEPTICON_NEO4J_URI", Some("bolt://kg:7687")),
+            ("DECEPTICON_NEO4J_USER", None),
+            ("DECEPTICON_NEO4J_PASSWORD", None),
+            ("DECEPTICON_NEO4J_DATABASE", Some("neo4j")),
+        ]);
+        let text = invoke_health(
+            health_tool(),
+            json!({"engagement_name":"alpha","kg_engagement":"alpha"}),
+        )
+        .await;
+        let payload = health_json(&text);
+        assert_eq!(payload["ok"], false);
+        assert_eq!(
+            payload["error"],
+            "KGStore missing required env vars: DECEPTICON_NEO4J_USER, DECEPTICON_NEO4J_PASSWORD"
+        );
     }
 
     #[tokio::test]
@@ -1233,7 +1357,38 @@ mod tests {
         let payload = health_json(&text);
         assert_eq!(payload["ok"], false);
         assert_eq!(payload["neo4j"]["uri"], "   ");
-        assert_eq!(payload["error"], "missing required DECEPTICON_NEO4J_URI");
+        assert_eq!(
+            payload["error"],
+            "KGStore missing required env vars: DECEPTICON_NEO4J_URI"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_unreachable_ipv4_returns_python_driver_error() {
+        let _lock = HEALTH_ENV.lock().await;
+        let _env = HealthEnv::apply(&[
+            ("DECEPTICON_NEO4J_URI", Some("  bolt://127.0.0.1:1  ")),
+            ("DECEPTICON_NEO4J_USER", Some(" neo4j ")),
+            ("DECEPTICON_NEO4J_PASSWORD", Some("secret-password-xyz")),
+            ("DECEPTICON_NEO4J_DATABASE", Some("  graphdb  ")),
+        ]);
+        let text = invoke_health(
+            health_tool(),
+            json!({"engagement_name":"alpha","kg_engagement":"alpha"}),
+        )
+        .await;
+        assert!(!text.contains("secret-password-xyz"));
+        let payload = health_json(&text);
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["neo4j"]["uri"], "  bolt://127.0.0.1:1  ");
+        assert_eq!(payload["neo4j"]["user"], " neo4j ");
+        assert_eq!(payload["neo4j"]["database"], "  graphdb  ");
+        assert_eq!(
+            payload["error"],
+            "Couldn't connect to 127.0.0.1:1 (resolved to ('127.0.0.1:1',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 1)) (reason [Errno 111] Connection refused)"
+        );
+        assert!(payload.get("revision").is_none());
+        assert!(payload.get("stats").is_none());
     }
 }
 
